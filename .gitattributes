@@ -1,0 +1,17 @@
+# Store text with LF line endings in the repository.
+* text=auto
+
+# Scripts that run on macOS/Linux, and the Python app that runs inside the Mac app, must keep LF.
+*.sh      text eol=lf
+*.command text eol=lf
+*.py      text eol=lf
+
+# Windows files keep CRLF.
+*.ps1 text eol=crlf
+*.iss text eol=crlf
+
+# Binary files
+*.png  binary
+*.ico  binary
+*.icns binary
+*.zip  binary

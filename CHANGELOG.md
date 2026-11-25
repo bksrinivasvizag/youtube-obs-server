@@ -1,0 +1,27 @@
+# Changelog
+
+## 2.1.1
+
+- **Updates from GitHub Releases:** a daily check, "Update to x.y.z" in the window, Settings and the Mac menu bar, one-click install (or automatically at 03:00), checksum checks, and automatic roll back on the Mac and Linux if a new version doesn't start. The Windows installer starts the app again after an update.
+- The window is a little taller by default (750 instead of 700 points), so Settings fits.
+- **macOS menu bar icon** with status, what's playing, Open Window, Open Phone Remote, Copy OBS URL, Start/Stop Server, Show Only in Menu Bar and Quit. "Show only in the menu bar" is on by default on a Mac.
+- **Works with Vorssaint's "Auto Quit":** the hidden window stays open but invisible, and while hidden the app ignores Quit requests from other apps. Quit in the menu, logging out and shutting down still quit it.
+- **Text size** setting (100–200%) with ⌘/Ctrl +, − and 0 shortcuts; Macs start at 130%.
+- **Video quality** setting: Automatic, 4K, 1440p, 1080p, 720p, 480p, 360p.
+- OBS pages check for route changes **every second** (was 3 seconds) and switch straight away.
+- **Refuses a busy port** on macOS and Linux, where another program could otherwise keep answering OBS on `127.0.0.1`.
+- Finds the old hand-made `server.py` setup (LaunchAgent `com.youtube.obs.server`) and offers to turn it off.
+- `app.log` in the settings folder records starts, quits and ignored Quit requests.
+- Tests in `tests/`, and Mac update scripts in `deploy/mac/`.
+
+## 2.1.0
+
+- **Schedule tab:** switch a route automatically at set times and days, with catch-up when the app starts.
+
+## 2.0.0
+
+- Route editor, phone remote with PIN, OBS switching without a refresh, player options, auto run, control link, installers for Windows, macOS and Linux, and settings carried over from 1.0.
+
+## 1.0
+
+- First packaged app: fixed channel routes and one selectable video.

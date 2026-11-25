@@ -1,0 +1,163 @@
+# YouTube OBS Server
+
+A small desktop app that serves YouTube live channels, videos and playlists at simple local web addresses (for example `http://127.0.0.1:8081/peace`) for OBS Browser sources, with a phone remote to change what plays. Serving the YouTube player from a local page avoids YouTube's embed error 153 in OBS.
+
+It runs on Windows, macOS and Linux, and needs only Python 3.10+ and its standard library (Tkinter for the window).
+
+## Features
+
+- **Routes:** each route is a web address on this computer that OBS can show: a channel's current live stream, a video, or a playlist. Add, edit, reorder, import and export them.
+- **Switchable routes:** change what `/youtubelink` (or any route marked "Switchable") plays from the app, a phone, a Stream Deck or a schedule. OBS switches within about a second, without refreshing the source.
+- **Phone remote** at `http://<this computer>:<port>/control`, protected by a PIN.
+- **Schedule:** switch a route to a channel or link at set times and days.
+- **Player options:** autoplay, start muted, controls, loop, captions, and **video quality** (Automatic, 4K, 1440p, 1080p, 720p, 480p, 360p).
+- **Text size** from 100% to 200%.
+- **macOS menu bar icon**, with the option to live only in the menu bar.
+- **Updates** from this repository's GitHub Releases, installed with one click (or automatically at 03:00), with automatic roll back on the Mac and Linux if a new version doesn't start.
+- **Auto run** at sign-in, single copy only, and a log of starts, quits and updates (`app.log`).
+
+## Install
+
+### Windows
+
+Run `YouTubeOBSServer-Setup-<version>.exe` (from the Releases page, or build it: see [Build the installers](#build-the-installers)). If an older version is installed, it upgrades it in place.
+
+| Option | What it does |
+|---|---|
+| Install for all users / just for me | All users goes to Program Files and needs admin. Just for me needs no admin. |
+| Desktop shortcut | Adds a shortcut to the desktop. |
+| Launch automatically when I sign in | Starts the app at sign-in, minimized, with the server running. You can change it later under Settings → Auto run. |
+| Allow phones and other computers on my network | Adds a Windows Firewall rule for private networks (all-users installs only). |
+
+Windows may show "Windows protected your PC" because the installer isn't code-signed: choose **More info → Run anyway**.
+
+### macOS
+
+Open `YouTubeOBSServer-<version>.dmg` and drag **YouTube OBS Server** onto **Applications**. The released disk image is for Apple Silicon Macs (M1 and later). The first time, Control-click the app and choose **Open**, because it isn't notarized. Turn on auto run in the app under Settings → Auto run. To update a Mac that already has the app, see [`deploy/mac/`](deploy/mac/).
+
+### Linux
+
+```
+bash installer/linux/install.sh            # add --autorun to start it at sign-in
+```
+
+It needs Python 3.10+ and Tkinter (`sudo apt install python3-tk`), installs for your user only (no admin), and adds an applications-menu entry.
+
+### Run from source (any system)
+
+```
+python app.py               # window + server
+python app.py --headless    # server only, for a computer without a screen
+```
+
+Settings are saved in `%APPDATA%\YouTubeOBSServer` (Windows), `~/Library/Application Support/YouTubeOBSServer` (macOS) or `~/.config/YouTubeOBSServer` (Linux).
+
+## Uninstall
+
+- **Windows:** Settings → Apps → YouTube OBS Server → Uninstall, or **Uninstall YouTube OBS Server** in the Start menu. It removes the app, its shortcuts, the auto-run entry (even if you turned it on inside the app) and the firewall rule, then asks whether to delete your saved routes and settings too.
+- **macOS:** double-click **Uninstall YouTube OBS Server.command** in the disk image (also in this repository at `installer/macos/Uninstall.command`). It stops the app (including a copy hidden in the menu bar), removes its sign-in entry and the app, and asks before deleting your settings and logs.
+- **Linux:** `bash ~/.local/share/youtube-obs-server/uninstall.sh`. Add `--delete-settings` to remove settings without asking.
+
+## Use it with OBS
+
+1. Open the app. The server starts by itself and the header shows **Running**.
+2. On the **Connect** tab, choose a route and press **Copy**.
+3. In OBS: Sources → **+** → **Browser**. Paste the URL and set the size to 1920 × 1080. Tick **Control audio via OBS** to mix the sound in OBS.
+
+The default routes:
+
+| Route | Shows |
+|---|---|
+| `/youtubelink` | The selected video. Change it from **Now playing**, the phone remote, a control link or the schedule. |
+| `/peace`, `/orc`, `/music`, `/awakening`, `/murlis`, `/shantisarovar`, `/telugumurli`, `/Avyaktmurlis` | That channel's current live stream |
+
+`http://127.0.0.1:8081/` lists every route.
+
+## Change what plays
+
+- **In the app (Now playing tab):** paste a link and press **Play**, pick a channel and press **Play channel**, or double-click a recent item.
+- **From a phone:** open the remote link from the **Connect** tab (for example `http://192.168.1.20:8081/control`) and enter the PIN once.
+- **From a Stream Deck or shortcut:** use the control link from the Connect tab, for example
+  `http://127.0.0.1:8081/set?route=/youtubelink&pin=1234&link=VIDEO_ID`
+  or `channel=/murlis` instead of `link=`. On a Stream Deck, use **Website** with **GET request in background**.
+- **On a schedule (Schedule tab):** add an item with a time, days, the route and what to play.
+
+Only switchable routes can be changed this way; by default that's `/youtubelink`.
+
+## Settings
+
+- **Server:** port (default 8081), "Allow phones and other computers on my network", remote PIN (4–12 letters or numbers; empty for no PIN).
+- **Text size:** 100–200%. Shortcuts: ⌘/Ctrl **+**, **−**, and **0** to reset. Macs start at 130%, because Tk on macOS draws 1 pixel per point.
+- **Player:** play automatically, start muted, show player controls, loop, captions, update OBS automatically, and **video quality**. YouTube picks its quality from the player's size, so a fixed quality gives the player that size and scales it to fill the page. YouTube still goes lower when the internet is slow, and can't go higher than the stream offers.
+- **Auto run:** launch at sign-in, start the server when the app opens, start minimized, ask before quitting, and (macOS) show only in the menu bar.
+- **Updates:** check for a new version once a day, install new versions automatically at 03:00, **Check now** and **Install**.
+
+## Updates
+
+Once a day (and when you press **Check now**), the app asks GitHub for the [latest release](https://github.com/bksrinivasvizag/youtube-obs-server/releases/latest) of this repository. The request carries only the app's name and version. You can turn the daily check off in Settings → Updates.
+
+When a newer version exists, **Update to x.y.z** appears in the window, in Settings → Updates and in the Mac menu bar menu. Clicking it asks first, then:
+
+| Installed as | What happens |
+|---|---|
+| Windows installer | Downloads `YouTubeOBSServer-Setup-x.y.z.exe`, checks it against `SHA256SUMS.txt`, quits, and runs it silently. The installer starts the app again. |
+| Mac app (`.dmg`), Linux install | Downloads `app.py`, checks its checksum and version, keeps the current file as `app-before-update.py` in the settings folder, replaces it, and restarts. If the new version doesn't answer within a minute, the previous version is put back and started again. |
+| Anything else (running from source, other builds) | Opens the release page. |
+
+The restart takes a few seconds; video already playing in OBS keeps playing. With **Install new versions automatically at 03:00** on, it updates by itself at that time without asking. Every step is written to `app.log`.
+
+A release must contain `app.py`, `YouTubeOBSServer-Setup-<version>.exe`, `YouTubeOBSServer-<version>.dmg` and `SHA256SUMS.txt`, and be tagged `v<version>`.
+
+## macOS: the menu bar icon
+
+A TV icon near the clock shows whether the server is running, what's playing, and has **Open Window**, **Open Phone Remote**, **Copy OBS URL**, **Start/Stop Server**, **Show Only in Menu Bar** and **Quit**.
+
+With "Show only in the menu bar" on (the default on a Mac), the app has no Dock icon and closing the window only hides it; the server keeps running. Use **Quit** in the menu to quit.
+
+- The hidden window stays open but invisible. Utilities such as **Vorssaint's "Auto Quit"** quit apps whose last window closes, which would stop the server.
+- While hidden, the app also ignores Quit requests from other apps (Vorssaint sends one when someone closes the window with the red button). Logging out, restarting and shutting down still quit it.
+- `app.log` in the settings folder records each start, each quit and why, and each ignored Quit.
+
+## Troubleshooting
+
+- **"Port 8081 is in use":** another program uses the port. Close it, or choose another port in Settings and update the URLs in OBS. On a Mac this is often an old hand-made `server.py` (LaunchAgent `com.youtube.obs.server`); the app offers to turn it off.
+- **A phone can't open the remote:** the phone and computer must be on the same network; on Windows set the network to **Private** and allow the app in Windows Firewall.
+- **A channel shows "This video is unavailable":** the channel isn't live. Right-click the source in OBS and choose **Refresh** once it is.
+- **YouTube's title and buttons show for a few seconds when switching scenes in OBS:** OBS reloads the source when "Refresh browser when scene becomes active" or "Shutdown source when not visible" is ticked. Untick both to keep the sources playing in the background.
+- **The app stops by itself on a Mac:** check `app.log` in the settings folder for the reason.
+- **An update didn't work:** `app.log` says why. On the Mac and Linux the previous version is put back by itself; it's also kept as `app-before-update.py` in the settings folder.
+- **Nothing changes in OBS:** check that "Update OBS automatically" is on, or refresh the source.
+- **No sound in OBS:** tick **Control audio via OBS** and check that "Start muted" is off.
+
+## Build the installers
+
+Build each one on its own operating system. (These scripts were made for 2.0 and haven't been tried with 2.1.1 yet.)
+
+- **Windows:** Python 3.10+ and [Inno Setup 6](https://jrsoftware.org/isinfo.php), then `.\build_windows.ps1`. You get `dist\YouTubeOBSServer-Setup-<version>.exe` and a portable folder.
+- **macOS:** Python 3.10+ and Xcode's command-line tools, then `bash build_macos.sh` for `dist/YouTubeOBSServer-<version>.dmg`.
+
+## Update Macs that already have the app
+
+The installed Mac app runs `Contents/Resources/app.py` with its own Python, so it can be updated by replacing that file. See [`deploy/mac/`](deploy/mac/).
+
+## Tests
+
+```
+python tests/run_all.py
+```
+
+Each test uses temporary settings and free ports. Some open the window for a moment; the macOS parts are tested with a stand-in on other systems.
+
+## Files
+
+| Path | Purpose |
+|---|---|
+| `app.py` | The whole app: window, web server, phone remote, menu bar icon |
+| `assets/` | App icon (PNG, ICO, ICNS) |
+| `build_windows.ps1`, `installer/windows.iss`, `installer/version_info.txt` | Windows app and installer |
+| `build_macos.sh`, `installer/macos/Uninstall.command` | macOS app, disk image and uninstaller |
+| `installer/linux/` | Linux install and uninstall |
+| `requirements-build.txt` | Build tools (PyInstaller, certifi) |
+| `deploy/mac/` | Scripts to update and check Macs that have the app |
+| `tests/` | Tests |
+| `CHANGELOG.md` | What changed in each version |

@@ -1,0 +1,19 @@
+# Build output and tools
+dist/
+build/
+.venv/
+venv/
+*.spec
+__pycache__/
+*.py[cod]
+
+# Settings and logs written by the app at run time (they live in the user's settings folder, not here)
+settings.json
+settings.*.json
+app.log
+menubar.log
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
