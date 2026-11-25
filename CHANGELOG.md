@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.1.2
+
+- **Fixed https on the Mac app.** Its built-in Python has no trusted-certificate list of its own, so update checks, channel `@handle` look-ups and video titles failed with `CERTIFICATE_VERIFY_FAILED`. The app now also uses macOS's own list (`/etc/ssl/cert.pem`). Macs on 2.1.1 can't fetch this update by themselves; install it once with the disk image or `deploy/mac/`.
+
 ## 2.1.1
 
 - **Updates from GitHub Releases:** a daily check, "Update to x.y.z" in the window, Settings and the Mac menu bar, one-click install (or automatically at 03:00), checksum checks, and automatic roll back on the Mac and Linux if a new version doesn't start. The Windows installer starts the app again after an update.

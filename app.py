@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Callable
 
 APP_NAME = "YouTube OBS Server"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 APP_KEY = "YouTubeOBSServer"            # settings folder, startup entry name
 APP_USER_MODEL_ID = "BrahmaKumaris.YouTubeOBSServer"
 WINDOWS_MUTEX = "YouTubeOBSServerMutex"  # the installer uses this to detect a running copy
@@ -188,16 +188,29 @@ def parse_source(text: str) -> tuple[str, str]:
 _SSL_CONTEXT = None
 
 
+MACOS_CERTIFICATES = "/etc/ssl/cert.pem"  # the trusted certificates macOS itself ships
+
+
 def _ssl_context():
-    """Use certifi's certificates when bundled (needed by packaged macOS apps), else the system ones."""
+    """Trusted certificates for https: certifi's when bundled, else the system's.
+
+    On macOS also macOS's own list: a Python bundled inside an app (like the installed Mac app) has none of its own,
+    and every https request (YouTube lookups, update checks) would fail with CERTIFICATE_VERIFY_FAILED.
+    """
     global _SSL_CONTEXT
     if _SSL_CONTEXT is None:
         import ssl
         try:
             import certifi
-            _SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+            context = ssl.create_default_context(cafile=certifi.where())
         except Exception:  # noqa: BLE001
-            _SSL_CONTEXT = ssl.create_default_context()
+            context = ssl.create_default_context()
+        if sys.platform == "darwin" and os.path.isfile(MACOS_CERTIFICATES):
+            try:
+                context.load_verify_locations(cafile=MACOS_CERTIFICATES)
+            except (OSError, ssl.SSLError):
+                pass
+        _SSL_CONTEXT = context
     return _SSL_CONTEXT
 
 

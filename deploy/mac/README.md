@@ -9,6 +9,7 @@ The installed Mac app (`/Applications/YouTube OBS Server.app`) runs `Contents/Re
 | `check_log.sh [lines]` | Is the server answering, how long the app has run, which `app.py` is installed, and the end of `app.log`. Read-only. |
 | `remove_old_copies.sh` | Moves extra copies of the app (anything outside `/Applications`) to the Trash. |
 | `snapshot.sh` | Memory and CPU of the app and of OBS right now. Read-only. |
+| `make_dmg.sh <version> <sha256> [source.dmg]` | Makes `YouTubeOBSServer-<version>.dmg` for a release from an existing release's app bundle (own Python + launcher) with the new `app.py`, version and ad-hoc signature. Works in `/tmp/ytobs-dmg`; installs nothing. |
 | `mem_sampler.py PORT MINUTES INTERVAL LOAD` | Records memory, CPU, threads and open files over time, optionally with LOAD small requests per second, to check for leaks. Run it with the app's Python: `"/Applications/YouTube OBS Server.app/Contents/MacOS/python3" -I mem_sampler.py 8081 12 30 0`. |
 
 ## From a Windows PC (PowerShell)
