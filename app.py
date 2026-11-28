@@ -3475,8 +3475,13 @@ class App:
 
     # closing -------------------------------------------------------------------------------
     def on_close(self) -> None:
-        """The window's close button. With the menu bar icon it only hides the window; the server keeps running."""
-        if self.menu_bar_only():
+        """The window's close button.
+
+        With the Mac menu bar icon it only hides the window. On Windows and Linux, while the server is running, it
+        minimizes to the taskbar without asking, so OBS and the phone remote keep working; with the server stopped
+        it quits. A Mac with a Dock icon quits, as before.
+        """
+        if self.menu_bar_only() or (sys.platform != "darwin" and self.server.running):
             self.hide_window()
             return
         self.quit_app()

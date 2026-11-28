@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Close button on Windows and Linux:** while the server is running, closing the window now sends it to the taskbar without asking, so OBS and the phone remote keep working. With the server stopped it quits, as before. The Mac is unchanged.
+
 ## 2.1.2
 
 - **Fixed https on the Mac app.** Its built-in Python has no trusted-certificate list of its own, so update checks, channel `@handle` look-ups and video titles failed with `CERTIFICATE_VERIFY_FAILED`. The app now also uses macOS's own list (`/etc/ssl/cert.pem`). Macs on 2.1.1 can't fetch this update by themselves; install it once with the disk image or `deploy/mac/`.

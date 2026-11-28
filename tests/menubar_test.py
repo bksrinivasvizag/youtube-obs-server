@@ -180,7 +180,15 @@ try:
     check("Windows: sign-in start minimizes as before", root.state() == "iconic", root.state())
     check("Windows: no menu bar checkbox", "menu_bar_only" not in win.option_vars)
     win.on_close(); spin(root, 0.2)
-    check("Windows: close quits as before", not server.running)
+    check("Windows: close while running -> taskbar, server keeps running",
+          root.state() == "iconic" and server.running, root.state())
+    win.stop_server(); spin(root, 0.2)
+    win.on_close(); spin(root, 0.2)
+    try:
+        root.state(); gone = False
+    except app.tk.TclError:
+        gone = True
+    check("Windows: close with the server stopped -> quits", gone)
 finally:
     sys.platform = REAL_PLATFORM
 
