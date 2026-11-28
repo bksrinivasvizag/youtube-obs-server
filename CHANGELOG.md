@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.3
 
 - **Close button on Windows and Linux:** while the server is running, closing the window now sends it to the taskbar without asking, so OBS and the phone remote keep working. With the server stopped it quits, as before. The Mac is unchanged.
 
