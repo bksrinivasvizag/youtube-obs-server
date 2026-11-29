@@ -6,7 +6,7 @@ It runs on Windows, macOS and Linux, and needs only Python 3.10+ and its standar
 
 ## Features
 
-- **Routes:** each route is a web address on this computer that OBS can show: a channel's current live stream, a video, or a playlist. Add, edit, reorder, import and export them.
+- **Routes:** each route is a web address on this computer that OBS can show: a channel's current live stream, a video, or a playlist. Add, edit, reorder, import and export them. When adding a route choose **Channel live** (paste the channel's @handle or link, its ID, or any video of the channel — even a copied live broadcast link — and the app finds the channel and shows its live link) or **A video or playlist**.
 - **Switchable routes:** change what `/youtubelink` (or any route marked "Switchable") plays from the app, a phone, a Stream Deck or a schedule. OBS switches within about a second, without refreshing the source.
 - **Phone remote** at `http://<this computer>:<port>/control`, protected by a PIN. Also works as an OBS dock.
 - **Full control page** at `http://<this computer>:<port>/admin`: routes, schedule, player options, PINs and updates from any device on your network, protected by a separate admin PIN.
@@ -77,8 +77,11 @@ The default routes:
 ## Change what plays
 
 - **In the app (Now playing tab):** paste a link and press **Play**, pick a channel and press **Play channel**, or double-click a recent item.
-- **From a phone:** open the remote link from the **Connect** tab (for example `http://192.168.1.20:8081/control`) and enter the PIN once. Paste a link and press **Play**, or tap a channel or recent item to select it and press **Play** in the bar at the bottom. Tapping only selects, so a stray tap never changes what's live; tap the item again, or press **Clear**, to cancel.
-- **From an OBS dock:** in OBS choose **Docks → Custom Browser Docks…**, add `http://127.0.0.1:8081/control` (use this computer's port) and press **Apply**. On the same computer no PIN is needed. Keys: ↑/↓ select, Enter plays, Esc clears.
+- **From a phone:** on the **Connect** tab press **QR** next to the remote link and scan the code with the phone's camera (or type the link, for example `http://192.168.1.20:8081/control`), then enter the PIN once. Paste a link, or tap a channel or recent item, to select it, and press **Play** in the bar at the bottom: one Play for all three. Tapping only selects, so a stray tap never changes what's live; tap the item again, or press **Clear**, to cancel.
+- **From an OBS dock:** in OBS choose **Docks → Custom Browser Docks…**, add `http://127.0.0.1:8081/control` (use this computer's port; the address is also on the **Connect** tab) and press **Apply**. Use `127.0.0.1`, not the computer's network address (`192.168…`): it keeps working when the network address changes, and needs no PIN. If the remote is opened on this computer through its network address, it shows a note with the `127.0.0.1` address to use instead. Keys: ↑/↓ select, Enter plays, Esc clears.
+- **Hide or fold the lists:** the **Link**, **Channels** and **Recent** buttons beside the title hide or show those sections; the small ▾ arrow on each heading folds its list away. Each phone or dock remembers its choice. When the title and buttons need two lines, both are centered.
+- **FTB (fade to black):** the red **FTB** button at the top asks first, then OBS fades to black over a second and the channel stops (no picture, no sound). While it's active the FTB button flashes. Press FTB again (it asks again) to play the same thing, or play anything else. The app window has the same FTB button in its header, beside Start/Stop server; the full control page has it on the Play tab; a control link can do it too (`/set?route=/youtubelink&black=1`, or `black=0` to play again). Playing anything, including the schedule, ends it.
+- **Start in FTB** (Settings → Auto run, on by default): when the app starts, switchable routes start faded to black, so OBS shows black and nothing plays until someone plays something or presses FTB. At that start the schedule doesn't catch up on what was missed (later scheduled changes still play). After the app restarts itself for an update it doesn't fade to black, so an update never interrupts a stream. Channel routes like `/peace` aren't affected.
 - **From a Stream Deck or shortcut:** use the control link from the Connect tab, for example
   `http://127.0.0.1:8081/set?route=/youtubelink&pin=1234&link=VIDEO_ID`
   or `channel=/murlis` instead of `link=`. On a Stream Deck, use **Website** with **GET request in background**.

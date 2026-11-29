@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Remote: one Play button.** The link box has no Play of its own any more: a pasted link becomes the selection ("Next: YouTube link …") and the one Play at the bottom plays the link, a channel or a recent item, whichever is selected.
+- **QR codes** for the phone remote and the full control page: a **QR** button on their rows on the Connect tab opens a large code to scan with a phone, with the address and the PIN to type. Made inside the app (no internet); the PIN isn't inside the code.
+
+- **Add route: Channel live or A video or playlist.** For Channel live, paste the channel's @handle or link, its ID, or any video of the channel (a copied live broadcast link too): the app finds the channel, shows "✓ Channel: … · Live link: …", and fills in the name and path. The route then always shows what the channel has live, instead of one broadcast that ends. The same choice is in the full control page's route editor.
+
+- **Start in FTB** (Settings → Auto run, on by default; also on the full control page): the app starts with switchable routes faded to black, so nothing plays until someone chooses. The schedule's catch-up is skipped at that start; later scheduled changes still play. Not after an update restart (app.log shows it), so updates never black out a stream. Fixed channel routes aren't affected.
+
+- **FTB (fade to black):** a red **FTB** button fades OBS to black over a second and stops the channel (the YouTube player is unloaded, so no sound). It asks first in a clear pop-up, flashes while active, and pressing it again (after asking) plays the same thing again. On the remote (top row), in the app window's header beside Start/Stop server, on the full control page, and as a control link (`black=1` / `black=0`). Playing anything ends it.
+- **Remote: hide or fold the lists.** **Link**, **Channels** and **Recent** buttons beside the title hide or show those sections, and a small ▾ arrow on each heading folds its list. Each phone or OBS dock remembers its choice; ↑/↓ skip hidden lists. When the title row needs two lines, both lines are centered.
+- **OBS dock keeps working when the network address changes.** The Connect tab shows the dock address `http://127.0.0.1:<port>/control`. When the remote is opened on the computer running the app through its network address (for example a dock set to `192.168…`), it shows a note with the `127.0.0.1` address and a Copy button. The full control page lists the `127.0.0.1` links too.
+- Connect tab: the phone remote row has a list of all this computer's network addresses; pick one, then **Copy** or **Open** it (the choice is kept). Slimmer link rows, so everything fits the window, including the Stream Deck section.
+
 ## 2.1.5
 
 - **New remote page (phone and OBS dock):** a compact layout made for narrow OBS custom browser docks and phones. A slim Now playing bar at the top, "Play a YouTube link" above the lists, and Channels and Recent each scrolling in their own box.

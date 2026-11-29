@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Callable
 
 APP_NAME = "YouTube OBS Server"
-APP_VERSION = "2.1.5"
+APP_VERSION = "2.1.6"
 APP_KEY = "YouTubeOBSServer"            # settings folder, startup entry name
 APP_USER_MODEL_ID = "BrahmaKumaris.YouTubeOBSServer"
 WINDOWS_MUTEX = "YouTubeOBSServerMutex"  # the installer uses this to detect a running copy
@@ -126,6 +126,19 @@ def lan_addresses() -> list[str]:
         if ip and not ip.startswith(("127.", "169.254.", "0.")) and ip not in result:
             result.append(ip)
     return result
+
+
+_lan_cache: tuple[float, list[str]] = (-1e9, [])
+
+
+def cached_lan_addresses(max_age: float = 60) -> list[str]:
+    """lan_addresses(), looked up again at most once a minute (the remote and full control pages ask often)."""
+    global _lan_cache
+    stamp, found = _lan_cache
+    if time.monotonic() - stamp > max_age:
+        found = lan_addresses()
+        _lan_cache = (time.monotonic(), found)
+    return list(found)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -261,6 +274,49 @@ def fetch_title(kind: str, value: str, timeout: float = 8) -> str:
         return ""
 
 
+def channel_of_video(video_id: str, timeout: float = 10) -> tuple[str, str]:
+    """The channel (ID, name) a video belongs to: from YouTube's public oEmbed data, else from the video's page."""
+    try:
+        data = json.loads(_fetch_text("https://www.youtube.com/oembed?format=json&url=" +
+                                      urllib.parse.quote(f"https://www.youtube.com/watch?v={video_id}", safe=""),
+                                      timeout, 200_000))
+        author = str(data.get("author_url") or "")
+        if author.startswith("https://www.youtube.com/"):
+            return lookup_channel(author, timeout)
+    except Exception:  # noqa: BLE001 - try the video page instead
+        pass
+    try:
+        page = _fetch_text(f"https://www.youtube.com/watch?v={video_id}", timeout)
+    except (urllib.error.URLError, OSError) as exc:
+        raise SourceError("Couldn't reach YouTube to find the video's channel. Check the internet connection.") from exc
+    match = re.search(r'"channelId":"(UC[A-Za-z0-9_-]{22})"', page)
+    if not match:
+        raise SourceError("Couldn't find the channel of that video. Paste the channel's link or @handle instead.")
+    name = re.search(r'"ownerChannelName":"((?:[^"\\]|\\.)*)"', page)
+    try:
+        return match.group(1), json.loads(f'"{name.group(1)}"') if name else ""
+    except ValueError:
+        return match.group(1), ""
+
+
+def resolve_channel_live(text: str) -> tuple[str, str]:
+    """For "Channel live": the channel from an @handle, a channel link or ID, or any video of the channel (a copied
+    live broadcast link included, so the route keeps working after that broadcast ends). Returns (channel ID,
+    channel name). May block on the network."""
+    kind, value = parse_source(text)
+    if kind == "playlist":
+        raise SourceError("A playlist has no live stream. Paste the channel's link or @handle, or choose "
+                          "“A video or playlist”.")
+    if kind == "video":
+        return channel_of_video(value)
+    if kind == "lookup":
+        return lookup_channel(value)
+    try:
+        return lookup_channel(f"https://www.youtube.com/channel/{value}")  # only for its name
+    except SourceError:
+        return value, ""
+
+
 def resolve_input(text: str) -> tuple[str, str, str]:
     """Parse a pasted link and look up channel handles. Returns (type, value, name). May block on the network."""
     kind, value = parse_source(text)
@@ -278,7 +334,12 @@ def watch_url(kind: str, value: str) -> str:
     return f"https://www.youtube.com/watch?v={value}"
 
 
+BLACK_EMBED = "about:blank"  # a route on black screen: the OBS page covers the player with black and stops it
+
+
 def embed_url(route: dict, player: dict) -> str:
+    if route.get("black"):
+        return BLACK_EMBED
     kind, value = route["type"], route["source"]
     params = {
         "autoplay": "1" if player.get("autoplay", True) else "0",
@@ -378,6 +439,7 @@ def normalize_route(raw: dict) -> dict:
         "source": source,
         "switchable": bool(raw.get("switchable", False)),
         "title": str(raw.get("title", "")).strip()[:200],
+        "black": bool(raw.get("black", False)),  # black screen: OBS shows black, nothing plays
     }
 
 
@@ -410,6 +472,7 @@ def default_settings() -> dict:
         "pin": new_pin(),
         "admin_pin": "",  # opens the full control page (/admin) on other devices; empty = only on this computer
         "auto_start": True,
+        "start_ftb": True,  # when the app starts, switchable routes start faded to black: nothing plays until chosen
         "start_minimized": True,
         "confirm_quit": True,
         "menu_bar_only": sys.platform == "darwin",  # macOS: menu bar icon, no Dock icon, closing hides the window
@@ -473,7 +536,7 @@ class Store:
         size = raw.get("text_size")
         if isinstance(size, int) and not isinstance(size, bool) and TEXT_SIZES[0] <= size <= TEXT_SIZES[-1]:
             data["text_size"] = size
-        for key in ("allow_network", "auto_start", "start_minimized", "confirm_quit", "menu_bar_only",
+        for key in ("allow_network", "auto_start", "start_ftb", "start_minimized", "confirm_quit", "menu_bar_only",
                     "keep_old_mac_server", "schedule_enabled", "schedule_catch_up", "update_check",
                     "update_auto_install"):
             if isinstance(raw.get(key), bool):
@@ -605,12 +668,36 @@ class Store:
                 title = next((r.get("title", "") for r in self.data["recent"] if (r["type"], r["source"]) == (kind, source)), "")
             if not title and kind == "channel":
                 title = next((r["name"] for r in self.data["routes"] if r["type"] == "channel" and r["source"] == source and r is not route), "")
-            route.update(type=kind, source=source, title=title)
+            route.update(type=kind, source=source, title=title, black=False)  # playing anything ends a black screen
             recent = [r for r in self.data["recent"] if (r["type"], r["source"]) != (kind, source)]
             self.data["recent"] = ([{"type": kind, "source": source, "title": title}] + recent)[:MAX_RECENT]
             result = dict(route)
         self._commit(reason)
         return result
+
+    def set_black(self, path: str, on: bool) -> dict:
+        """Black screen on a route: OBS shows black and nothing plays, until it's turned off or something is played.
+        What the route played before is kept, so turning it off plays that again."""
+        with self.lock:
+            route = next((r for r in self.data["routes"] if r["path"].lower() == path.lower()), None)
+            if route is None:
+                raise SourceError(f"There is no route called {path}.")
+            route["black"] = bool(on)
+            result = dict(route)
+        self._commit("play")
+        return result
+
+    def black_switchable(self) -> list[str]:
+        """Fade every switchable route to black (Start in FTB). Returns their paths."""
+        with self.lock:
+            paths = []
+            for route in self.data["routes"]:
+                if route["switchable"]:
+                    route["black"] = True
+                    paths.append(route["path"])
+        if paths:
+            self._commit("play")
+        return paths
 
     def set_title(self, kind: str, source: str, title: str) -> None:
         if not title:
@@ -687,6 +774,7 @@ class Scheduler:
         self.history: list[str] = []
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
+        self.skip_catch_up = False  # set when the app started in FTB: nothing plays until someone chooses
 
     @staticmethod
     def occurrences(entry: dict, start: dt.datetime, end: dt.datetime):
@@ -718,7 +806,8 @@ class Scheduler:
         with self.lock:
             now = self.clock().replace(microsecond=0)
             if self.last is None:
-                start = now - dt.timedelta(hours=24) if self.store.get("schedule_catch_up") else now
+                catch_up = self.store.get("schedule_catch_up") and not self.skip_catch_up
+                start = now - dt.timedelta(hours=24) if catch_up else now
             elif now < self.last:  # the clock was turned back
                 self.last = now
                 return []
@@ -828,7 +917,25 @@ def player_quality(player: dict) -> str:
 PLAYER_SCRIPT = r"""
 (function (cfg) {
   var CHECK_EVERY = 1000;  // ms; the server is on this computer, so checking often costs nothing
-  var frame = document.getElementById('player'), current = cfg.embed;
+  var frame = document.getElementById('player'), cover = document.getElementById('black'), current = cfg.embed;
+  // Fade to black (FTB): a black panel fades in over everything (OBS can make the page background transparent),
+  // then the player stops. Playing again starts the player and fades the black away.
+  var FADE = 1000, fadeTimer = null;
+  function show(embed) {
+    clearTimeout(fadeTimer);
+    if (embed === 'about:blank') {
+      cover.style.display = 'block';
+      void cover.offsetWidth;  // start the fade from where it is now
+      cover.style.opacity = '1';
+      fadeTimer = setTimeout(function () { frame.src = embed; }, FADE);
+    } else {
+      frame.src = embed;
+      if (cover.style.display !== 'none') {
+        cover.style.opacity = '0';
+        fadeTimer = setTimeout(function () { cover.style.display = 'none'; }, FADE);
+      }
+    }
+  }
 
   function fit() {
     if (!cfg.width) return;
@@ -846,7 +953,7 @@ PLAYER_SCRIPT = r"""
       .then(function (d) {
         if (!d || !d.embed) return;
         if (d.quality && d.quality !== cfg.quality) { window.location.reload(); return; }  // new player size
-        if (d.embed !== current) { current = d.embed; frame.src = current; }  // switch straight away
+        if (d.embed !== current) { current = d.embed; show(current); }  // switch straight away
       })
       .catch(function () {});
   }, CHECK_EVERY);
@@ -869,9 +976,11 @@ def player_page(route: dict, player: dict) -> str:
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <title>{html.escape(route['name'])}</title>
-<style>html,body{{margin:0;width:100%;height:100%;background:#000;overflow:hidden}}{frame_css}</style>
+<style>html,body{{margin:0;width:100%;height:100%;background:#000;overflow:hidden}}{frame_css}
+#black{{position:fixed;inset:0;background:#000;z-index:1;transition:opacity 1s;{'display:block;opacity:1' if embed == BLACK_EMBED else 'display:none;opacity:0'}}}</style>
 </head><body>
 <iframe id="player" src="{html.escape(embed, quote=True)}" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
+<div id="black"></div>
 <script>window.YTOBS_PAGE = {json_script(page)};</script>
 <script>{PLAYER_SCRIPT}</script></body></html>"""
 
@@ -912,7 +1021,25 @@ button.primary{background:var(--accent);color:#09231c}button:disabled{opacity:.5
 .now{display:flex;align-items:center;gap:10px;background:var(--card);border-radius:12px;padding:10px 12px;flex:none}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--accent);flex:none}.dot.off{background:var(--bad)}
 .badge{flex:none;font-size:12px;font-weight:700;border-radius:6px;padding:2px 7px;background:#29384c;color:var(--muted)}.badge.live{background:#4a2026;color:var(--live)}
-.top{flex:none;display:flex;align-items:baseline;gap:6px;margin:0 0 8px}.k{color:var(--accent);font-size:12px;font-weight:700;letter-spacing:.12em}.ttl{font-weight:700}
+.top{flex:none;display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:0 0 8px}.k{color:var(--accent);font-size:12px;font-weight:700;letter-spacing:.12em}.ttl{font-weight:700}
+.brand{display:flex;align-items:baseline;gap:6px}
+.views{margin-left:auto;display:flex;flex-wrap:wrap;gap:6px}
+.top.wrapped{justify-content:center}.top.wrapped .brand,.top.wrapped .views{width:100%;justify-content:center;margin-left:0}
+.pill{font-size:12px;font-weight:700;padding:3px 10px;border-radius:999px;background:none;border:1px solid var(--line);color:var(--muted)}
+.pill.on{border-color:var(--accent);color:var(--accent)}
+.ftb{font-size:13px;font-weight:800;letter-spacing:.06em;padding:4px 14px;border-radius:8px;background:#d32f2f;color:#fff;border:1px solid #d32f2f}
+.ftb:hover{background:#e53935}
+.ftb.active{animation:ftbflash .8s steps(1) infinite}
+@keyframes ftbflash{0%{background:#ff1744;border-color:#ffcdd2;box-shadow:0 0 12px 3px rgba(255,23,68,.75)}
+ 50%{background:#4a1015;border-color:#ff1744;box-shadow:none;color:#ff8a80}}
+#modal{position:fixed;inset:0;z-index:5;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;padding:16px}
+.mbox{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;width:100%;max-width:340px}
+.mtitle{font-weight:700;font-size:17px;margin-bottom:6px}.mrow{justify-content:flex-end;margin-top:14px}
+button.danger{background:#d32f2f;color:#fff}
+.sect{display:flex;align-items:center;gap:6px;width:100%;background:none;border-radius:0;padding:0;text-align:left;cursor:pointer}
+.sect .arr{display:inline-block;width:12px;font-size:11px;transition:transform .15s}.sect.folded .arr{transform:rotate(-90deg)}
+#localtip{flex:none;background:#2a3346;border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin-bottom:8px;font-size:13px}
+#localtip code{color:var(--accent);font:inherit;font-weight:700;overflow-wrap:anywhere}
 #offline{flex:none;background:#3a1d22;color:var(--bad);border-radius:10px;padding:8px 12px;font-size:14px;margin-bottom:8px}
 #app{flex:1;min-height:0;display:flex;flex-direction:column}
 .list{flex:0 1 auto;min-height:44px;overflow-y:auto;overscroll-behavior:contain;background:var(--card);border:1px solid var(--line);border-radius:12px;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
@@ -924,11 +1051,14 @@ button.primary{background:var(--accent);color:#09231c}button:disabled{opacity:.5
 .item.sel,.item.sel .ic,.item.sel .tag{background:var(--sel);color:var(--seltext)}
 .playbar{flex:none;display:flex;align-items:center;gap:8px;margin-top:auto;padding-top:12px}
 #pick{font-weight:600}#pick.armed{color:var(--seltext)}
+#link.armed{border-color:var(--seltext);box-shadow:0 0 0 1px var(--seltext)}
 #toast{position:fixed;left:50%;top:12px;transform:translateX(-50%);background:#0b1220;border:1px solid var(--line);padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .2s;max-width:92%;pointer-events:none;z-index:2}
 #toast.show{opacity:1}#toast.bad{color:var(--bad)}
-@media (pointer:coarse){.item{padding:13px 14px}button{padding:12px 18px}}
+@media (pointer:coarse){.item{padding:13px 14px}button{padding:12px 18px}.pill{padding:6px 12px}.ftb{padding:7px 16px}.sect{padding:4px 0}}
 </style></head><body><main>
-<div class="top"><span class="k">YOUTUBE / OBS</span><span class="ttl">– Remote</span></div>
+<div class="top" id="top"><span class="brand"><span class="k">YOUTUBE / OBS</span><span class="ttl">– Remote</span></span><span class="views hidden" id="views"><button type="button" class="ftb" id="ftb" title="Fade to black: OBS fades to black and the channel stops">FTB</button><button type="button" class="pill on" id="showlk" aria-pressed="true" title="Show or hide the link box">Link</button><button type="button" class="pill on" id="showch" aria-pressed="true" title="Show or hide the channel list">Channels</button><button type="button" class="pill on" id="showrc" aria-pressed="true" title="Show or hide the recent list">Recent</button></span></div>
+<div id="localtip" class="hidden">This page uses the network address <code id="tiphost"></code>. If it changes, an OBS dock with this address stops working. On this computer use <code id="tipurl"></code> instead (OBS → Docks → Custom Browser Docks…).
+ <div class="row" style="margin-top:6px"><button type="button" class="pill on" id="tipcopy">Copy address</button><button type="button" class="pill" id="tipclose">Hide</button></div></div>
 <div id="offline" class="hidden">Can’t reach YouTube OBS Server. Retrying…</div>
 <div id="pinbox" class="card hidden"><div style="font-weight:700">Enter the PIN</div>
 <p class="muted">The PIN is shown in the YouTube OBS Server app on the Connect tab.</p>
@@ -938,18 +1068,53 @@ button.primary{background:var(--accent);color:#09231c}button:disabled{opacity:.5
  <div class="now" id="now"><span class="dot" id="dot"></span><div class="grow"><div class="one" style="font-weight:700" id="nowtitle"></div><div class="one muted" id="nowmeta"></div></div><span class="badge" id="nowbadge"></span></div>
  <div class="muted" id="next" style="margin-top:6px"></div>
  <div id="targetwrap"><span class="label">Route</span><select id="target"></select></div>
- <span class="label">Play a YouTube link</span>
- <form id="form" class="row"><input id="link" placeholder="Paste YouTube link here" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="primary" id="play">Play</button></form>
- <span class="label chanwrap">Channels</span><div class="list chanwrap" id="channels"></div>
- <span class="label recentwrap">Recent</span><div class="list recentwrap" id="recent"></div>
+ <div id="linkwrap" style="flex:none"><span class="label">Play a YouTube link</span>
+ <form id="form" class="row"><input id="link" placeholder="Paste YouTube link here" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done"></form></div>
+ <button type="button" class="label sect" id="chanhead" aria-expanded="true" aria-controls="channels" title="Fold or unfold the list"><span class="arr">▾</span>Channels</button><div class="list" id="channels"></div>
+ <button type="button" class="label sect" id="recenthead" aria-expanded="true" aria-controls="recent" title="Fold or unfold the list"><span class="arr">▾</span>Recent</button><div class="list" id="recent"></div>
  <div class="playbar"><div class="grow one muted" id="pick"></div><button type="button" id="clear">Clear</button><button type="button" class="primary" id="go">Play</button></div>
-</div><div id="toast"></div></main>
+</div><div id="toast"></div>
+<div id="modal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="mtitle"><div class="mbox">
+ <div class="mtitle" id="mtitle"></div><div class="muted" id="mtext" style="font-size:14px"></div>
+ <div class="row mrow"><button type="button" id="mno">Cancel</button><button type="button" id="myes"></button></div></div></div></main>
 <script>
 (function () {
   // Tap a channel or recent item to select it; it plays only when Play in the bottom bar is pressed.
   var $ = function (id) { return document.getElementById(id); };
   var KEY = 'ytobs_pin', state = null, busy = false, pin = '', lastSig = '', sel = null, items = [];
+  // per device (each phone or OBS dock keeps its own): lists hidden with the top buttons or folded with the arrows
+  var VIEW_KEY = 'ytobs_remote_view', view = {lkHide: false, chHide: false, chFold: false, rcHide: false, rcFold: false, tipHide: false};
+  var counts = {ch: 0, rc: 0};
   try { pin = localStorage.getItem(KEY) || ''; } catch (e) {}
+  try {
+    var saved = JSON.parse(localStorage.getItem(VIEW_KEY) || '{}');
+    Object.keys(view).forEach(function (k) { if (typeof saved[k] === 'boolean') view[k] = saved[k]; });
+  } catch (e) {}
+  function saveView() { try { localStorage.setItem(VIEW_KEY, JSON.stringify(view)); } catch (e) {} }
+  function shown(kind) { return counts[kind] > 0 && !view[kind + 'Hide'] && !view[kind + 'Fold']; }
+  function applyView() {
+    $('linkwrap').classList.toggle('hidden', view.lkHide);
+    $('showlk').classList.toggle('on', !view.lkHide);
+    $('showlk').setAttribute('aria-pressed', view.lkHide ? 'false' : 'true');
+    [['ch', 'chanhead', 'channels', 'showch'], ['rc', 'recenthead', 'recent', 'showrc']].forEach(function (s) {
+      var k = s[0], hide = view[k + 'Hide'], fold = view[k + 'Fold'], head = $(s[1]);
+      head.classList.toggle('hidden', !counts[k] || hide);
+      head.classList.toggle('folded', fold);
+      head.setAttribute('aria-expanded', fold ? 'false' : 'true');
+      $(s[2]).classList.toggle('hidden', !shown(k));
+      $(s[3]).classList.toggle('on', !hide);
+      $(s[3]).setAttribute('aria-pressed', hide ? 'false' : 'true');
+      if (shown(k)) fade($(s[2]));
+    });
+  }
+  function localAddress() { return 'http://127.0.0.1:' + (location.port || '80') + '/control'; }
+  function copyText(text) {  // works in an OBS dock too, where the clipboard API isn't available over http
+    var box = document.createElement('textarea'); box.value = text; box.style.position = 'fixed'; box.style.opacity = '0';
+    document.body.appendChild(box); box.select();
+    var ok = false; try { ok = document.execCommand('copy'); } catch (e) {}
+    document.body.removeChild(box);
+    toast(ok ? 'Copied: ' + text : 'Select the address and copy it: ' + text, !ok);
+  }
   function savePin(v) { pin = v; try { v ? localStorage.setItem(KEY, v) : localStorage.removeItem(KEY); } catch (e) {} }
   function toast(msg, bad) {
     var t = $('toast'); t.textContent = msg; t.className = 'show' + (bad ? ' bad' : '');
@@ -958,7 +1123,31 @@ button.primary{background:var(--accent);color:#09231c}button:disabled{opacity:.5
   function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
   function target() { return $('target').value; }
   function current() { var p = target(); return state.routes.filter(function (x) { return x.path === p; })[0]; }
-  function isOn(it) { var r = current(); return !!r && r.type === it.type && r.source === it.source; }
+  function isOn(it) { var r = current(); return !!r && !r.black && r.type === it.type && r.source === it.source; }
+  // a small pop-up drawn in the page (an OBS dock may not show the browser's own confirm box)
+  var modalYes = null;
+  function ask(title, text, yesText, danger, onYes) {
+    $('mtitle').textContent = title; $('mtext').textContent = text;
+    $('myes').textContent = yesText; $('myes').className = danger ? 'danger' : 'primary';
+    modalYes = onYes; $('modal').classList.remove('hidden'); $('mno').focus();
+  }
+  function closeModal() { modalYes = null; $('modal').classList.add('hidden'); }
+  // FTB (fade to black): OBS fades to black and the channel stops; pressed again, it plays again
+  function ftb() {
+    var r = state && current();
+    if (!r || busy) return;
+    var what = (r.title || r.source) + ' on ' + r.path;
+    if (!r.black) {
+      ask('Fade to black?', 'OBS fades to a black screen and ' + what + ' stops: no picture and no sound. ' +
+          'Press FTB again to bring it back.', 'Fade to black', true, function () { send({black: true}); });
+    } else {
+      ask('End fade to black?', what + ' plays again in OBS.', 'Play again', false, function () { send({black: false}); });
+    }
+  }
+  function fitTop() {  // when the title and the buttons need two lines, center both
+    var top = $('top'); top.classList.remove('wrapped');
+    if (!$('views').classList.contains('hidden') && $('views').offsetTop > top.querySelector('.brand').offsetTop + 4) top.classList.add('wrapped');
+  }
   function fade(box) { box.classList.toggle('more', box.scrollTop + box.clientHeight < box.scrollHeight - 2); }
   function fill(box, list) {
     var top = box.scrollTop, focused = document.activeElement && document.activeElement.getAttribute('data-key');
@@ -991,6 +1180,11 @@ button.primary{background:var(--accent);color:#09231c}button:disabled{opacity:.5
     $('pinbox').classList.toggle('hidden', !locked);
     $('nobox').classList.toggle('hidden', locked || sw.length > 0);
     $('app').classList.toggle('hidden', locked || sw.length === 0);
+    $('views').classList.toggle('hidden', locked || sw.length === 0);
+    fitTop();
+    var viaNetwork = !!state.sameComputer && ['127.0.0.1', 'localhost'].indexOf(location.hostname) < 0;
+    $('localtip').classList.toggle('hidden', !viaNetwork || view.tipHide);
+    if (viaNetwork) { $('tiphost').textContent = location.host; $('tipurl').textContent = localAddress(); }
     if (locked || !sw.length) return;
     var box = $('target'), chosen = box.value, opts = JSON.stringify(sw.map(function (r) { return [r.path, r.name]; }));
     if (box.getAttribute('data-sig') !== opts) {
@@ -1004,11 +1198,14 @@ button.primary{background:var(--accent);color:#09231c}button:disabled{opacity:.5
     box.value = chosen;
     $('targetwrap').classList.toggle('hidden', sw.length < 2);
     var r = current();
-    $('nowtitle').textContent = r.title || r.source;
-    $('nowmeta').textContent = r.typeLabel + ' · ' + r.path;
+    $('nowtitle').textContent = r.black ? 'Faded to black' : r.title || r.source;
+    $('nowmeta').textContent = (r.black ? 'Stopped: ' + (r.title || r.source) : r.typeLabel) + ' · ' + r.path;
     $('now').title = 'OBS browser source for this route: ' + location.protocol + '//' + location.host + r.path;
-    $('nowbadge').textContent = r.type === 'channel' ? 'Live' : r.typeLabel;
-    $('nowbadge').className = 'badge' + (r.type === 'channel' ? ' live' : '');
+    $('nowbadge').textContent = r.black ? 'FTB' : r.type === 'channel' ? 'Live' : r.typeLabel;
+    $('nowbadge').className = 'badge' + (r.black || r.type === 'channel' ? ' live' : '');
+    $('ftb').classList.toggle('active', !!r.black);
+    $('ftb').setAttribute('aria-pressed', r.black ? 'true' : 'false');
+    $('ftb').title = r.black ? 'Faded to black. Press to play again.' : 'Fade to black: OBS fades to black and the channel stops';
     $('next').textContent = state.next ? 'Next scheduled change: ' + state.next : '';
     $('next').classList.toggle('hidden', !state.next);
     var chans = routes.filter(function (x) { return x.type === 'channel' && !x.switchable; }).map(function (c) {
@@ -1019,11 +1216,12 @@ button.primary{background:var(--accent);color:#09231c}button:disabled{opacity:.5
               sub: i.typeLabel, body: {link: i.source}};
     });
     items = chans.concat(recent);
-    if (sel && !items.some(function (it) { return it.key === sel.key; })) sel = null;  // no longer in the lists
-    var sig = JSON.stringify([chans, recent, r.type, r.source, sel && sel.key]);
+    if (sel && sel.key !== 'link' && !items.some(function (it) { return it.key === sel.key; })) sel = null;  // gone
+    $('link').classList.toggle('armed', !!sel && sel.key === 'link');
+    var sig = JSON.stringify([chans, recent, r.type, r.source, !!r.black, sel && sel.key]);
     if (sig !== lastSig) { lastSig = sig; fill($('channels'), chans); fill($('recent'), recent); }
-    [].forEach.call(document.querySelectorAll('.chanwrap'), function (e) { e.classList.toggle('hidden', !chans.length); });
-    [].forEach.call(document.querySelectorAll('.recentwrap'), function (e) { e.classList.toggle('hidden', !recent.length); });
+    counts = {ch: chans.length, rc: recent.length};
+    applyView();
     updateBar();
   }
   function choose(it) { sel = sel && sel.key === it.key ? null : it; render(); }
@@ -1040,7 +1238,7 @@ button.primary{background:var(--accent);color:#09231c}button:disabled{opacity:.5
       .then(function (r) { return r.json().then(function (d) { return {status: r.status, ok: r.ok, data: d}; }); });
   }
   function send(body, done) {
-    if (busy) return; busy = true; $('play').disabled = true; updateBar();
+    if (busy) return; busy = true; updateBar();
     body.path = target();
     if (body.link) toast('Working…');
     post('/api/play', body).then(function (x) {
@@ -1048,37 +1246,67 @@ button.primary{background:var(--accent);color:#09231c}button:disabled{opacity:.5
       if (!x.ok) { toast(x.data.error || 'Something went wrong.', true); return; }
       state = x.data.state; if (done) done(); toast(x.data.message);
     }).catch(function () { toast('Can’t reach the server. Is it running?', true); })
-      .then(function () { busy = false; $('play').disabled = false; if (state) render(); });
+      .then(function () { busy = false; if (state) render(); });
   }
   function playSelected() {
     if (!sel || busy || isOn(sel)) return;
     var it = sel;
-    send(JSON.parse(JSON.stringify(it.body)), function () { if (sel && sel.key === it.key) sel = null; });
+    send(JSON.parse(JSON.stringify(it.body)), function () {
+      if (sel && sel.key === it.key) sel = null;
+      if (it.key === 'link') $('link').value = '';
+    });
   }
   $('go').onclick = playSelected;
   $('clear').onclick = clearSel;
+  $('chanhead').onclick = function () { view.chFold = !view.chFold; saveView(); applyView(); };
+  $('recenthead').onclick = function () { view.rcFold = !view.rcFold; saveView(); applyView(); };
+  $('ftb').onclick = ftb;
+  $('mno').onclick = closeModal;
+  $('myes').onclick = function () { var go = modalYes; closeModal(); if (go) go(); };
+  $('modal').onclick = function (e) { if (e.target === $('modal')) closeModal(); };  // a tap outside the box cancels
+  $('showlk').onclick = function () { view.lkHide = !view.lkHide; saveView(); applyView(); };
+  $('showch').onclick = function () { view.chHide = !view.chHide; if (!view.chHide) view.chFold = false; saveView(); applyView(); };
+  $('showrc').onclick = function () { view.rcHide = !view.rcHide; if (!view.rcHide) view.rcFold = false; saveView(); applyView(); };
+  $('tipcopy').onclick = function () { copyText(localAddress()); };
+  $('tipclose').onclick = function () { view.tipHide = true; saveView(); $('localtip').classList.add('hidden'); };
   ['channels', 'recent'].forEach(function (id) { $(id).addEventListener('scroll', function () { fade($(id)); }); });
-  window.addEventListener('resize', function () { fade($('channels')); fade($('recent')); });
+  window.addEventListener('resize', function () { fade($('channels')); fade($('recent')); fitTop(); });
   document.addEventListener('keydown', function (e) {
+    if (!$('modal').classList.contains('hidden')) {  // the pop-up takes the keys: Esc cancels, Enter on a button presses it
+      if (e.key === 'Escape') { e.preventDefault(); closeModal(); }
+      return;
+    }
     var t = e.target, tag = (t.tagName || '').toLowerCase(), row = t.getAttribute && t.getAttribute('data-key');
     if (!state || tag === 'input' || tag === 'select' || tag === 'textarea' || $('app').classList.contains('hidden')) return;
     if (tag === 'button' && !row) return;  // Clear, Play and the link button keep their own Enter
     if (e.key === 'Escape') { clearSel(); return; }
     if (e.key === 'Enter' && sel && (!row || row === sel.key)) { e.preventDefault(); playSelected(); return; }
-    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && items.length) {
+    var visible = items.filter(function (it) { return shown(it.key.indexOf('ch:') === 0 ? 'ch' : 'rc'); });
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && visible.length) {
       e.preventDefault();
       var i = -1;
-      items.forEach(function (it, n) { if (sel && it.key === sel.key) i = n; });
-      i = e.key === 'ArrowDown' ? Math.min(i + 1, items.length - 1) : Math.max(i - 1, 0);
-      sel = items[i]; render();
+      visible.forEach(function (it, n) { if (sel && it.key === sel.key) i = n; });
+      i = e.key === 'ArrowDown' ? Math.min(i + 1, visible.length - 1) : Math.max(i - 1, 0);
+      sel = visible[i]; render();
       [].forEach.call(document.querySelectorAll('.item'), function (b) {
         if (b.getAttribute('data-key') === sel.key) { b.focus(); b.scrollIntoView({block: 'nearest'}); }
       });
     }
   });
-  $('form').onsubmit = function (e) {
-    e.preventDefault(); var v = $('link').value.trim();
-    if (v) send({link: v}, function () { $('link').value = ''; }); else toast('Paste a YouTube link first.', true);
+  // the link box has no Play of its own: a pasted link becomes the selection, and the one Play in the bar plays it
+  function pickLink() {
+    var v = $('link').value.trim();
+    if (v) sel = {key: 'link', name: 'YouTube link: ' + v, type: 'link', source: v, body: {link: v}};
+    else if (sel && sel.key === 'link') sel = null;
+    render();
+  }
+  $('link').addEventListener('input', pickLink);
+  ['focus', 'click'].forEach(function (ev) {  // back to the link after picking a channel
+    $('link').addEventListener(ev, function () { if ($('link').value.trim() && !(sel && sel.key === 'link')) pickLink(); });
+  });
+  $('form').onsubmit = function (e) {  // Enter in the box only selects the link
+    e.preventDefault();
+    if ($('link').value.trim()) pickLink(); else toast('Paste a YouTube link first.', true);
   };
   $('target').onchange = function () { lastSig = ''; render(); };
   $('pinform').onsubmit = function (e) {
@@ -1136,6 +1364,10 @@ button:disabled{opacity:.45;cursor:default}
 #toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:#0b1220;border:1px solid var(--line);padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .2s;max-width:92%;pointer-events:none;z-index:3}
 #toast.show{opacity:1}#toast.bad{color:var(--bad)}
 .links div{margin:4px 0;overflow-wrap:anywhere}
+.ftb{font-weight:800;letter-spacing:.06em;padding:8px 18px;border-radius:8px;background:#d32f2f;color:#fff;border:1px solid #d32f2f}
+.ftb.active{animation:ftbflash .8s steps(1) infinite}
+@keyframes ftbflash{0%{background:#ff1744;border-color:#ffcdd2;box-shadow:0 0 12px 3px rgba(255,23,68,.75)}
+ 50%{background:#4a1015;border-color:#ff1744;box-shadow:none;color:#ff8a80}}
 @media (pointer:coarse){button{padding:11px 16px}button.small{padding:9px 12px}}
 </style></head><body><main>
 <div class="top"><span class="k">YOUTUBE / OBS</span><span class="ttl">– Full control</span>
@@ -1153,6 +1385,7 @@ button:disabled{opacity:.45;cursor:default}
   <span class="label">Now playing</span>
   <div class="card row"><div class="grow"><div class="one" style="font-weight:700" id="nowtitle"></div><div class="one muted" id="nowmeta"></div></div><span class="badge" id="nowbadge"></span></div>
   <div class="muted" id="nownext" style="margin-top:6px"></div>
+  <div style="margin-top:8px"><button class="ftb" type="button" id="blackadmin" title="Fade to black: OBS fades to black and the channel stops">FTB</button></div>
   <span class="label">Play a YouTube link</span>
   <form id="linkform" class="row"><input id="link" class="grow" placeholder="Paste YouTube link here" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="primary">Play</button></form>
   <span class="label">Play a channel live</span>
@@ -1168,7 +1401,10 @@ button:disabled{opacity:.45;cursor:default}
    <div style="font-weight:700" id="routeedittitle"></div>
    <label class="f" for="r_name">Name</label><input id="r_name" placeholder="TV Peace of Mind">
    <label class="f" for="r_path">Path (the end of the OBS address)</label><input id="r_path" placeholder="/peace" autocapitalize="off" spellcheck="false">
-   <label class="f" for="r_link">YouTube channel, video or playlist</label><input id="r_link" placeholder="Paste YouTube link, @handle or ID" autocapitalize="off" spellcheck="false">
+   <label class="f">Plays</label>
+   <label class="check"><input type="radio" name="r_mode" id="r_live"> Channel live</label>
+   <label class="check"><input type="radio" name="r_mode" id="r_linkmode"> A video or playlist</label>
+   <label class="f" for="r_link" id="r_linklabel">Channel</label><input id="r_link" autocapitalize="off" spellcheck="false">
    <label class="check"><input type="checkbox" id="r_switch"> Switchable (change it from the remote, the app and the schedule)</label>
    <div class="err" id="r_err"></div>
    <div class="row"><button class="primary" type="button" id="r_save">Save</button><button type="button" id="r_cancel">Cancel</button></div>
@@ -1204,6 +1440,9 @@ button:disabled{opacity:.45;cursor:default}
   <div class="card"><div id="playeropts"></div>
    <label class="f" for="quality">Video quality</label><select id="quality"></select>
    <div class="muted" style="margin-top:6px">OBS reloads its sources a few seconds after the quality changes.</div></div>
+  <span class="label">When the app starts</span>
+  <div class="card"><label class="check"><input type="checkbox" id="s_ftb"> Start in FTB (fade to black): nothing plays until you choose</label>
+   <div class="muted">Switchable routes start faded to black, and the schedule doesn't catch up at that start. Not after an update.</div></div>
   <span class="label">Remote PIN</span>
   <div class="card"><div class="row"><input id="remotepin" class="grow" autocomplete="off" placeholder="No PIN"><button type="button" id="remotepinnew">New</button><button class="primary" type="button" id="remotepinsave">Save</button></div>
    <div class="muted" style="margin-top:6px">4–12 letters or numbers, asked by the remote on phones and other devices. Empty = no PIN.</div></div>
@@ -1309,13 +1548,15 @@ button:disabled{opacity:.45;cursor:default}
     fillSelect($('target'), sw.map(function (r) { return [r.path, r.name + '  (' + r.path + ')']; }), target() || defaultRoute());
     $('targetwrap').classList.toggle('hidden', sw.length < 2);
     var r = sw.filter(function (x) { return x.path === target(); })[0];
-    ['link', 'chanplay', 'recentplay'].forEach(function (id) { $(id).disabled = !r; });
+    ['link', 'chanplay', 'recentplay', 'blackadmin'].forEach(function (id) { $(id).disabled = !r; });
     if (!r) { $('nowtitle').textContent = 'No switchable route yet'; $('nowmeta').textContent = 'In Routes, edit a route and tick Switchable.'; $('nowbadge').textContent = ''; }
     else {
-      $('nowtitle').textContent = r.title || r.source; $('nowmeta').textContent = r.typeLabel + ' · ' + r.path;
-      $('nowbadge').textContent = r.type === 'channel' ? 'Live' : r.typeLabel;
-      $('nowbadge').className = 'badge' + (r.type === 'channel' ? ' live' : '');
+      $('nowtitle').textContent = r.black ? 'Faded to black' : r.title || r.source;
+      $('nowmeta').textContent = (r.black ? 'Stopped: ' + (r.title || r.source) : r.typeLabel) + ' · ' + r.path;
+      $('nowbadge').textContent = r.black ? 'FTB' : r.type === 'channel' ? 'Live' : r.typeLabel;
+      $('nowbadge').className = 'badge' + (r.black || r.type === 'channel' ? ' live' : '');
     }
+    $('blackadmin').classList.toggle('active', !!(r && r.black));  // flashes while faded to black
     $('nownext').textContent = state.scheduleEnabled && state.next ? 'Next scheduled change: ' + state.next : '';
     fillSelect($('chanpick'), channels().map(function (c) {
       return [c.path, c.name + (r && r.type === 'channel' && r.source === c.source ? '  · on air' : '')];
@@ -1349,7 +1590,15 @@ button:disabled{opacity:.45;cursor:default}
     $('routeedittitle').textContent = r ? 'Edit ' + r.path : 'Add a route';
     $('r_name').value = r ? r.name : ''; $('r_path').value = r ? r.path : ''; $('r_link').value = r ? r.source : '';
     $('r_switch').checked = !!(r && r.switchable); $('r_err').textContent = '';
+    var live = !r || r.type === 'channel';
+    $('r_live').checked = live; $('r_linkmode').checked = !live; routeMode();
     $('routeedit').classList.remove('hidden'); $('r_name').focus();
+  }
+  function routeMode() {
+    var live = $('r_live').checked;
+    $('r_linklabel').textContent = live ? 'Channel: @handle, channel link or ID, or any video of the channel (it plays what the channel has live)'
+                                        : 'Video or playlist link, or its ID';
+    $('r_link').placeholder = live ? '@channelname or a link' : 'Paste YouTube link here';
   }
   function closeRoute() { editingRoute = null; $('routeedit').classList.add('hidden'); }
   function renderSchedule() {
@@ -1414,10 +1663,13 @@ button:disabled{opacity:.45;cursor:default}
     $('adminpinclear').classList.toggle('hidden', !state.adminPinSet);
     $('adminpinnote').textContent = 'Needed to open this page on phones and other computers. Use a different PIN from the remote PIN.' +
       (state.adminPinSet ? '' : ' Not set now, so only the computer running the app can use this page.');
-    $('u_check').checked = state.updateCheck; $('u_auto').checked = state.updateAutoInstall;
+    $('u_check').checked = state.updateCheck; $('u_auto').checked = state.updateAutoInstall; $('s_ftb').checked = state.startFtb;
     $('serverinfo').textContent = 'Version ' + state.version + ' · port ' + state.port + ' · network access ' + (state.allowNetwork ? 'on' : 'off (only this computer)');
     if (changed('links', [state.lan, state.port, state.adminPinSet])) {
-      var links = $('links'); links.innerHTML = '';
+      var links = $('links'), local = 'http://127.0.0.1:' + state.port;
+      links.innerHTML = '';
+      links.appendChild(el('div', '', 'On the computer running the app (also for an OBS dock; keeps working when the network address changes): ' +
+                                      local + '/control and ' + local + '/admin'));
       state.lan.forEach(function (ip) {
         var base = 'http://' + ip + ':' + state.port;
         links.appendChild(el('div', '', 'Remote: ' + base + '/control'));
@@ -1440,12 +1692,20 @@ button:disabled{opacity:.45;cursor:default}
   $('chanplay').onclick = function () { if ($('chanpick').value) act('play', {path: target(), channel: $('chanpick').value}); };
   $('recentplay').onclick = function () { if ($('recentpick').value) act('play', {path: target(), link: $('recentpick').value}); };
   $('recentclear').onclick = function () { if (confirm('Clear the recent list?')) act('recent-clear'); };
+  $('blackadmin').onclick = function () {
+    var r = switchable().filter(function (x) { return x.path === target(); })[0];
+    if (!r) return;
+    var what = (r.title || r.source) + ' on ' + r.path;
+    if (r.black) { if (confirm('End fade to black?\n\n' + what + ' plays again in OBS.')) act('play', {path: r.path, black: false}); }
+    else if (confirm('Fade to black?\n\nOBS fades to a black screen and ' + what + ' stops: no picture and no sound. Press FTB again to bring it back.')) act('play', {path: r.path, black: true});
+  };
   $('routeadd').onclick = function () { openRoute(null); };
+  $('r_live').onchange = routeMode; $('r_linkmode').onchange = routeMode;
   $('r_cancel').onclick = closeRoute;
   $('r_save').onclick = function () {
     var body = {original: editingRoute, name: $('r_name').value, path: $('r_path').value, link: $('r_link').value.trim(),
-                switchable: $('r_switch').checked};
-    if (!body.link) { $('r_err').textContent = 'Paste a YouTube link, @handle or ID.'; return; }
+                switchable: $('r_switch').checked, mode: $('r_live').checked ? 'live' : 'link'};
+    if (!body.link) { $('r_err').textContent = body.mode === 'live' ? 'Paste the channel’s @handle or link, or a video of it.' : 'Paste a video or playlist link.'; return; }
     $('r_err').textContent = 'Saving…';
     act('route-save', body, function (problem) { if (problem) $('r_err').textContent = problem; else closeRoute(); });
   };
@@ -1492,6 +1752,7 @@ button:disabled{opacity:.45;cursor:default}
     if (confirm(text)) act('settings', {adminPin: ''});
   };
   $('u_check').onchange = function () { act('settings', {updateCheck: $('u_check').checked}); };
+  $('s_ftb').onchange = function () { act('settings', {startFtb: $('s_ftb').checked}); };
   $('u_auto').onchange = function () { act('settings', {updateAutoInstall: $('u_auto').checked}); };
   $('pinform').onsubmit = function (e) {
     e.preventDefault(); var v = $('pin').value.trim(); if (!v) return;
@@ -1605,8 +1866,11 @@ class RequestHandler(BaseHTTPRequestHandler):
         recent = [{**r, "typeLabel": TYPE_LABELS[r["type"]]} for r in data["recent"]]
         scheduler = getattr(self.server, "scheduler", None)
         upcoming = scheduler.next_label() if scheduler else ""
+        # this computer, but reached through its network address (e.g. an OBS dock set to 192.168.x.x), which breaks
+        # when the address changes: the page then suggests http://127.0.0.1:<port>/control instead
+        same_computer = self.client in cached_lan_addresses()
         return {"app": APP_NAME, "version": APP_VERSION, "pinRequired": self.pin_required(), "routes": routes,
-                "recent": recent, "next": upcoming}
+                "recent": recent, "next": upcoming, "sameComputer": same_computer}
 
     def play_request(self, params: dict) -> tuple[int, dict]:
         """Shared by POST /api/play and GET /set. Returns (status, response)."""
@@ -1622,6 +1886,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             return 404, {"error": "That route doesn't exist."}
         if not target["switchable"]:
             return 400, {"error": f"{target['path']} can't be changed from the remote. Tick “Switchable” for it in the app."}
+        wants_link = params.get("channel") or params.get("link") or params.get("v") or params.get("video")
+        if "black" in params and not wants_link:  # black screen on (black=1) or off again (black=0)
+            on = str(params["black"]).strip().lower() in ("1", "true", "yes", "on")
+            route = self.store.set_black(target["path"], on)
+            shown = route.get("title") or route["source"]
+            return 200, {"ok": True, "route": route,
+                         "message": f"Faded to black on {route['path']}." if on else f"Playing again on {route['path']}: {shown}"}
         try:
             if params.get("channel"):
                 channel = self.store.find_route(params["channel"])
@@ -1668,7 +1939,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         state.update({
             "local": is_loopback(self.client),
             "port": data["port"], "allowNetwork": data["allow_network"],
-            "lan": lan_addresses() if data["allow_network"] else [],
+            "lan": cached_lan_addresses() if data["allow_network"] else [],
             "remotePin": data["pin"], "adminPinSet": bool(data["admin_pin"]),
             "player": data["player"], "qualities": [[key, value[0]] for key, value in VIDEO_QUALITIES.items()],
             "schedule": [{**e, "daysLabel": days_label(e["days"]), "typeLabel": TYPE_LABELS[e["type"]]}
@@ -1676,6 +1947,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             "scheduleEnabled": data["schedule_enabled"], "scheduleCatchUp": data["schedule_catch_up"],
             "history": list(scheduler.history[:8]) if scheduler else [],
             "updateCheck": data["update_check"], "updateAutoInstall": data["update_auto_install"],
+            "startFtb": data["start_ftb"],
         })
         return state
 
@@ -1698,7 +1970,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                 store.clear_recent()
                 return 200, {"message": "Recent list cleared."}
             if action == "route-save":
-                kind, source, found = resolve_input(str(body.get("link", "")))
+                if body.get("mode") == "live":  # Channel live: from an @handle, channel link or ID, or any video
+                    source, found = resolve_channel_live(str(body.get("link", "")))
+                    kind = "channel"
+                else:
+                    kind, source, found = resolve_input(str(body.get("link", "")))
                 path = "/" + str(body.get("path", "")).strip().strip("/")
                 route = {"path": path, "name": str(body.get("name", "")).strip() or found, "type": kind,
                          "source": source, "switchable": bool(body.get("switchable")),
@@ -1767,7 +2043,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         data = self.store.snapshot()
         values: dict = {}
         for key, field in (("schedule_enabled", "scheduleEnabled"), ("schedule_catch_up", "scheduleCatchUp"),
-                           ("update_check", "updateCheck"), ("update_auto_install", "updateAutoInstall")):
+                           ("update_check", "updateCheck"), ("update_auto_install", "updateAutoInstall"),
+                           ("start_ftb", "startFtb")):
             if isinstance(body.get(field), bool):
                 values[key] = body[field]
         pins = {"pin": data["pin"], "admin_pin": data["admin_pin"]}
@@ -2611,6 +2888,13 @@ def setup_style(root, text_size: int = 100) -> None:
     style.map("TButton", background=[("disabled", CARD), ("active", BUTTON_HOVER)], foreground=[("disabled", "#5d6b7e")])
     style.configure("Accent.TButton", background=ACCENT, foreground=ACCENT_TEXT)
     style.map("Accent.TButton", background=[("disabled", CARD), ("active", "#7fe3c6")], foreground=[("disabled", "#5d6b7e")])
+    # FTB (fade to black): solid red; while active it flashes between the bright and the dim style
+    style.configure("FTB.TButton", background="#d32f2f", foreground="#ffffff", font=ui_font(10, True))
+    style.map("FTB.TButton", background=[("disabled", CARD), ("active", "#e53935")], foreground=[("disabled", "#5d6b7e")])
+    style.configure("FTBFlash.TButton", background="#ff1744", foreground="#ffffff", font=ui_font(10, True))
+    style.map("FTBFlash.TButton", background=[("active", "#ff5252")])
+    style.configure("FTBDim.TButton", background="#4a1015", foreground="#ff8a80", font=ui_font(10, True))
+    style.map("FTBDim.TButton", background=[("active", "#5c1a1f")])
     style.configure("Link.TButton", background=CARD, foreground=ACCENT, padding=(6, 2))
     style.configure("LinkBg.TButton", background=BG, foreground=ACCENT, padding=(4, 2))
     style.map("LinkBg.TButton", background=[("active", BG)], foreground=[("active", "#8ff0d3")])
@@ -2629,6 +2913,9 @@ def setup_style(root, text_size: int = 100) -> None:
     style.configure("TCombobox", fieldbackground=CARD, foreground=TEXT, background=BUTTON, arrowcolor=TEXT, padding=6)
     style.map("TCombobox", fieldbackground=[("readonly", CARD)], foreground=[("readonly", TEXT)],
               selectbackground=[("readonly", CARD)], selectforeground=[("readonly", TEXT)], bordercolor=[("focus", ACCENT)])
+    style.configure("Url.TCombobox", foreground=ACCENT, padding=4)  # a choice of links (Connect tab)
+    style.map("Url.TCombobox", fieldbackground=[("readonly", CARD)], foreground=[("readonly", ACCENT)],
+              selectbackground=[("readonly", CARD)], selectforeground=[("readonly", ACCENT)], bordercolor=[("focus", ACCENT)])
     style.configure("TCheckbutton", background=BG, foreground=TEXT, indicatorbackground=CARD, indicatorforeground=ACCENT_TEXT,
                     indicatormargin=(0, 0, 8, 0), padding=(0, 3))
     style.map("TCheckbutton", background=[("active", BG)], indicatorbackground=[("selected", ACCENT), ("active", BUTTON)])
@@ -2653,6 +2940,250 @@ def route_label(route: dict) -> str:
     return f"{route['name']}  ({route['path']})"
 
 
+# ----------------------------------------------------------------------------------------------
+# QR codes (for the phone remote and the full control page), made here: no internet, no extra package
+# ----------------------------------------------------------------------------------------------
+# Byte mode, error correction level M, versions 1-10 (up to 213 bytes: plenty for a web address).
+QR_ECC_PER_BLOCK = (0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26)  # level M, by version
+QR_BLOCKS = (0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5)
+
+
+def _qr_multiply(x: int, y: int) -> int:
+    z = 0
+    for i in reversed(range(8)):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        z ^= ((y >> i) & 1) * x
+    return z
+
+
+def _qr_divisor(degree: int) -> list[int]:
+    result = [0] * (degree - 1) + [1]
+    root = 1
+    for _ in range(degree):
+        for j in range(degree):
+            result[j] = _qr_multiply(result[j], root)
+            if j + 1 < degree:
+                result[j] ^= result[j + 1]
+        root = _qr_multiply(root, 0x02)
+    return result
+
+
+def _qr_remainder(data: list[int], divisor: list[int]) -> list[int]:
+    result = [0] * len(divisor)
+    for b in data:
+        factor = b ^ result.pop(0)
+        result.append(0)
+        for i, coef in enumerate(divisor):
+            result[i] ^= _qr_multiply(coef, factor)
+    return result
+
+
+def _qr_raw_modules(ver: int) -> int:
+    result = (16 * ver + 128) * ver + 64
+    if ver >= 2:
+        count = ver // 7 + 2
+        result -= (25 * count - 10) * count - 55
+        if ver >= 7:
+            result -= 36
+    return result
+
+
+def _qr_alignment(ver: int) -> list[int]:
+    if ver == 1:
+        return []
+    count, size = ver // 7 + 2, ver * 4 + 17
+    step = (ver * 8 + count * 3 + 5) // (count * 4 - 4) * 2
+    return list(reversed([size - 7 - i * step for i in range(count - 1)] + [6]))
+
+
+def _qr_format_bits(mask: int, level: int = 0) -> int:
+    data = (level << 3) | mask  # level M is 00 (L 01, Q 11, H 10)
+    rem = data
+    for _ in range(10):
+        rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+    return (data << 10 | rem) ^ 0x5412
+
+
+def _qr_version_bits(ver: int) -> int:
+    rem = ver
+    for _ in range(12):
+        rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+    return ver << 12 | rem
+
+
+QR_MASKS = (lambda x, y: (x + y) % 2 == 0, lambda x, y: y % 2 == 0, lambda x, y: x % 3 == 0,
+            lambda x, y: (x + y) % 3 == 0, lambda x, y: (x // 3 + y // 2) % 2 == 0,
+            lambda x, y: x * y % 2 + x * y % 3 == 0, lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0,
+            lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0)
+
+
+def _qr_penalty(grid: list[list[bool]]) -> int:
+    size, score = len(grid), 0
+    lines = [row for row in grid] + [[grid[y][x] for y in range(size)] for x in range(size)]
+    finder = (True, False, True, True, True, False, True)
+    for line in lines:
+        run = 1
+        for i in range(1, size + 1):
+            if i < size and line[i] == line[i - 1]:
+                run += 1
+            else:
+                if run >= 5:
+                    score += 3 + run - 5
+                run = 1
+        for i in range(size - 6):  # a finder-like 1:1:3:1:1 with 4 light modules on one side
+            if tuple(line[i:i + 7]) == finder:
+                before = line[max(0, i - 4):i]
+                after = line[i + 7:i + 11]
+                if (len(before) == 4 and not any(before)) or (len(after) == 4 and not any(after)):
+                    score += 40
+    for y in range(size - 1):
+        for x in range(size - 1):
+            if grid[y][x] == grid[y][x + 1] == grid[y + 1][x] == grid[y + 1][x + 1]:
+                score += 3
+    dark = sum(sum(row) for row in grid)
+    score += abs(dark * 20 - size * size * 10) // (size * size) * 10
+    return score
+
+
+def qr_matrix(text: str) -> list[list[bool]]:
+    """The QR code for text: rows of modules, True = dark (without the quiet zone)."""
+    data = text.encode("utf-8")
+    ver = next((v for v in range(1, 11) if _qr_raw_modules(v) // 8 - QR_ECC_PER_BLOCK[v] * QR_BLOCKS[v]
+                >= (4 + (8 if v < 10 else 16) + 8 * len(data) + 7) // 8), None)
+    if ver is None:
+        raise ValueError("Too long for a QR code here.")
+    capacity = _qr_raw_modules(ver) // 8 - QR_ECC_PER_BLOCK[ver] * QR_BLOCKS[ver]
+    bits = [0, 1, 0, 0] + [(len(data) >> i) & 1 for i in reversed(range(8 if ver < 10 else 16))]
+    for byte in data:
+        bits += [(byte >> i) & 1 for i in reversed(range(8))]
+    bits += [0] * min(4, capacity * 8 - len(bits))
+    bits += [0] * (-len(bits) % 8)
+    codewords = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    pad = 0xEC
+    while len(codewords) < capacity:
+        codewords.append(pad)
+        pad ^= 0xEC ^ 0x11
+    # error correction, in blocks, then interleaved
+    blocks_n, ecc_len = QR_BLOCKS[ver], QR_ECC_PER_BLOCK[ver]
+    raw = _qr_raw_modules(ver) // 8
+    short_n, short_len = blocks_n - raw % blocks_n, raw // blocks_n
+    divisor, blocks, k = _qr_divisor(ecc_len), [], 0
+    for i in range(blocks_n):
+        part = codewords[k:k + short_len - ecc_len + (0 if i < short_n else 1)]
+        k += len(part)
+        ecc = _qr_remainder(part, divisor)
+        blocks.append(part + ([0] if i < short_n else []) + ecc)
+    final = [blk[i] for i in range(len(blocks[0])) for j, blk in enumerate(blocks)
+             if i != short_len - ecc_len or j >= short_n]
+    # function patterns
+    size = ver * 4 + 17
+    grid = [[False] * size for _ in range(size)]
+    fixed = [[False] * size for _ in range(size)]
+
+    def put(x, y, dark):
+        grid[y][x], fixed[y][x] = dark, True
+    for i in range(size):
+        put(6, i, i % 2 == 0)
+        put(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                if 0 <= cx + dx < size and 0 <= cy + dy < size:
+                    put(cx + dx, cy + dy, max(abs(dx), abs(dy)) not in (2, 4))
+    align = _qr_alignment(ver)
+    last = len(align) - 1
+    for i, ax in enumerate(align):
+        for j, ay in enumerate(align):
+            if (i, j) not in ((0, 0), (0, last), (last, 0)):
+                for dy in range(-2, 3):
+                    for dx in range(-2, 3):
+                        put(ax + dx, ay + dy, max(abs(dx), abs(dy)) != 1)
+
+    def draw_format(mask):
+        f = _qr_format_bits(mask)
+        bit = lambda i: (f >> i) & 1 == 1  # noqa: E731
+        for i in range(6):
+            put(8, i, bit(i))
+        put(8, 7, bit(6))
+        put(8, 8, bit(7))
+        put(7, 8, bit(8))
+        for i in range(9, 15):
+            put(14 - i, 8, bit(i))
+        for i in range(8):
+            put(size - 1 - i, 8, bit(i))
+        for i in range(8, 15):
+            put(8, size - 15 + i, bit(i))
+        put(8, size - 8, True)
+    draw_format(0)  # reserves the format areas
+    if ver >= 7:
+        v = _qr_version_bits(ver)
+        for i in range(18):
+            a, b, dark = size - 11 + i % 3, i // 3, (v >> i) & 1 == 1
+            put(a, b, dark)
+            put(b, a, dark)
+    # the data, in the zigzag
+    i, total = 0, len(final) * 8
+    for right in range(size - 1, 0, -2):
+        if right <= 6:
+            right -= 1
+        for vert in range(size):
+            for j in range(2):
+                x = right - j
+                y = size - 1 - vert if (right + 1) & 2 == 0 else vert
+                if not fixed[y][x] and i < total:
+                    grid[y][x] = (final[i >> 3] >> (7 - (i & 7))) & 1 == 1
+                    i += 1
+    # the mask with the lowest penalty
+    best = None
+    for mask, rule in enumerate(QR_MASKS):
+        trial = [[grid[y][x] != (not fixed[y][x] and rule(x, y)) for x in range(size)] for y in range(size)]
+        saved = grid
+        grid = trial
+        draw_format(mask)
+        score = _qr_penalty(grid)
+        if best is None or score < best[0]:
+            best = (score, grid)
+        grid = saved
+    return best[1]
+
+
+class QRDialog:
+    """A large QR code for an address, to scan with a phone camera."""
+
+    def __init__(self, app: "App", title: str, url: str, note: str):
+        top = self.top = tk.Toplevel(app.root)
+        top.title(title)
+        top.configure(bg=BG)
+        top.transient(app.root)
+        top.resizable(False, False)
+        frame = ttk.Frame(top, padding=20)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=title, style="Heading.TLabel").pack(anchor="w")
+        ttk.Label(frame, text="Scan with the phone's camera to open it.", style="Muted.TLabel").pack(anchor="w", pady=(2, 10))
+        matrix = qr_matrix(url)
+        quiet = 4
+        cells = len(matrix) + quiet * 2
+        cell = max(4, px(300) // cells)
+        canvas = tk.Canvas(frame, width=cells * cell, height=cells * cell, bg="#ffffff", highlightthickness=0)
+        canvas.pack()
+        for y, row in enumerate(matrix):
+            for x, dark in enumerate(row):
+                if dark:
+                    x0, y0 = (x + quiet) * cell, (y + quiet) * cell
+                    canvas.create_rectangle(x0, y0, x0 + cell, y0 + cell, fill="#000000", width=0)
+        self.canvas, self.matrix = canvas, matrix
+        ttk.Label(frame, text=url, style="Good.TLabel").pack(anchor="w", pady=(10, 0))
+        if note:
+            ttk.Label(frame, text=note, style="Muted.TLabel", wraplength=px(320), justify="left").pack(anchor="w", pady=(4, 0))
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(12, 0))
+        ttk.Button(buttons, text="Close", command=top.destroy).pack(side="right")
+        ttk.Button(buttons, text="Copy address", command=lambda: app.copy(url, title)).pack(side="right", padx=(0, 8))
+        top.bind("<Escape>", lambda _e: top.destroy())
+        app.center(top)
+        top.focus_set()
+
+
 class RouteDialog:
     """Add or edit one route."""
 
@@ -2675,12 +3206,27 @@ class RouteDialog:
         self.path_var = tk.StringVar(value=route["path"] if route else "")
         self.source_var = tk.StringVar(value=route["source"] if route else "")
         self.switch_var = tk.BooleanVar(value=route["switchable"] if route else False)
+        # "live": a channel's live stream (from an @handle, channel link or ID, or any video of the channel);
+        # "link": one video or playlist
+        self.mode_var = tk.StringVar(value="link" if route and route["type"] != "channel" else "live")
+        self.resolved: tuple[str, str, str] | None = None  # (text, channel ID, channel name) found for "live"
+        self.lookup_job = None
+        self.lookup_seq = 0
 
         name_entry = self.field(frame, "NAME", self.name_var, "Shown in the app and on the remote, for example “Madhuban Murlis”.")
         path_entry = self.field(frame, "PATH", self.path_var, "Letters, numbers, - and _ only. OBS will use "
                                 f"http://127.0.0.1:{app.store.get('port')}/<path>.")
         path_entry.bind("<Key>", lambda _e: setattr(self, "path_touched", True))
-        self.source_entry = self.field(frame, "YOUTUBE SOURCE", self.source_var, None)
+        ttk.Label(frame, text="PLAYS", style="Section.TLabel").pack(anchor="w", pady=(10, 4))
+        modes = ttk.Frame(frame)
+        modes.pack(anchor="w")
+        for value, text in (("live", "Channel live"), ("link", "A video or playlist")):
+            ttk.Radiobutton(modes, text=text, value=value, variable=self.mode_var,
+                            command=self.mode_changed).pack(side="left", padx=(0, 18))
+        self.source_title = ttk.Label(frame, text="", style="Section.TLabel")
+        self.source_title.pack(anchor="w", pady=(10, 4))
+        self.source_entry = ttk.Entry(frame, textvariable=self.source_var, width=60)
+        self.source_entry.pack(fill="x")
         self.detect_label = ttk.Label(frame, text="", style="Muted.TLabel", wraplength=px(470), justify="left")
         self.detect_label.pack(anchor="w", pady=(4, 0))
         ttk.Checkbutton(frame, text="Switchable: can be changed from Now playing and the phone remote",
@@ -2695,7 +3241,7 @@ class RouteDialog:
 
         self.name_var.trace_add("write", self.suggest_path)
         self.source_var.trace_add("write", self.detect)
-        self.detect()
+        self.mode_changed()
         top.bind("<Return>", lambda _e: self.save())
         top.bind("<Escape>", lambda _e: top.destroy())
         app.center(top)
@@ -2715,28 +3261,102 @@ class RouteDialog:
             slug = re.sub(r"[^a-z0-9]+", "", self.name_var.get().lower())[:40]
             self.path_var.set("/" + slug if slug else "")
 
+    def mode_changed(self) -> None:
+        live = self.mode_var.get() == "live"
+        self.source_title.configure(text="CHANNEL" if live else "YOUTUBE LINK")
+        self.error_label.configure(text="")
+        self.detect()
+
     def detect(self, *_args) -> None:
         text = self.source_var.get().strip()
+        live = self.mode_var.get() == "live"
+        if self.lookup_job:
+            self.top.after_cancel(self.lookup_job)
+            self.lookup_job = None
         if not text:
-            self.detect_label.configure(text="Paste a channel, video or playlist link, an ID, or a channel @handle.", style="Muted.TLabel")
+            self.detect_label.configure(style="Muted.TLabel", text=(
+                "Paste the channel's @handle or link, its ID, or any video from the channel. The route always shows "
+                "what the channel has live." if live else "Paste a video or playlist link, or its ID."))
             return
         try:
             kind, value = parse_source(text)
         except SourceError as exc:
             self.detect_label.configure(text=str(exc), style="Bad.TLabel")
             return
-        if kind == "lookup":
-            self.detect_label.configure(text="Live channel. The app will look up the channel ID when you save.", style="Good.TLabel")
-        else:
-            self.detect_label.configure(text=f"{TYPE_LABELS[kind]} · {value}", style="Good.TLabel")
+        if not live:
+            if kind == "lookup":
+                self.detect_label.configure(text="Live channel. The app will look up the channel ID when you save.", style="Good.TLabel")
+            else:
+                self.detect_label.configure(text=f"{TYPE_LABELS[kind]} · {value}", style="Good.TLabel")
+            return
+        if kind == "playlist":
+            self.detect_label.configure(text="A playlist has no live stream. Paste the channel's link or @handle, "
+                                             "or choose “A video or playlist”.", style="Bad.TLabel")
+            return
+        if self.resolved and self.resolved[0] == text:
+            return self.show_channel(*self.resolved[1:])
+        self.detect_label.configure(text="Finding the channel on YouTube…", style="Muted.TLabel")
+        self.lookup_job = self.top.after(700, lambda: self.look_up(text))  # wait until typing or pasting stops
+
+    def look_up(self, text: str, then=None) -> None:
+        """Find the channel in the background; then show it (and save, when called from Save)."""
+        self.lookup_job = None
+        self.lookup_seq += 1
+        seq = self.lookup_seq
+
+        def work():
+            try:
+                channel_id, name = resolve_channel_live(text)
+                self.app.post(lambda: self.found(seq, text, channel_id, name, then))
+            except SourceError as exc:
+                message = str(exc)
+                self.app.post(lambda: self.not_found(seq, message, then))
+        threading.Thread(target=work, daemon=True).start()
+
+    def found(self, seq: int, text: str, channel_id: str, name: str, then) -> None:
+        if not self.top.winfo_exists() or seq != self.lookup_seq:
+            return
+        self.resolved = (text, channel_id, name)
+        if name and not self.name_var.get().strip():
+            self.name_var.set(name)  # also suggests the path
+        if self.source_var.get().strip() == text:
+            self.show_channel(channel_id, name)
+        if then:
+            then()
+
+    def not_found(self, seq: int, message: str, then) -> None:
+        if not self.top.winfo_exists() or seq != self.lookup_seq:
+            return
+        self.detect_label.configure(text=message, style="Bad.TLabel")
+        if then:
+            self.fail(message)
+
+    def show_channel(self, channel_id: str, name: str) -> None:
+        self.detect_label.configure(style="Good.TLabel", text=(
+            f"✓ Channel: {name or channel_id}\nLive link: {watch_url('channel', channel_id)}"))
 
     def save(self) -> None:
         if str(self.save_btn.cget("state")) == "disabled":
             return
+        text = self.source_var.get().strip()
+        if self.mode_var.get() == "live":
+            try:
+                parse_source(text)
+            except SourceError as exc:
+                self.error_label.configure(text=str(exc), style="Bad.TLabel")
+                return
+            if self.resolved and self.resolved[0] == text:
+                return self.finish("channel", self.resolved[1], self.resolved[2])
+            self.save_btn.configure(state="disabled")
+            self.error_label.configure(text="Finding the channel on YouTube…", style="Muted.TLabel")
+            if self.lookup_job:
+                self.top.after_cancel(self.lookup_job)
+            self.look_up(text, then=lambda: self.finish("channel", self.resolved[1], self.resolved[2]))
+            return
         try:
-            kind, value = parse_source(self.source_var.get())
+            kind, value = parse_source(text)
         except SourceError as exc:
-            self.error_label.configure(text=str(exc))
+            self.error_label.configure(text=str(exc), style="Bad.TLabel")
             return
         if kind != "lookup":
             self.finish(kind, value, "")
@@ -2954,6 +3574,9 @@ class App:
         self.lan: list[str] = []
         self.server_error = ""
         self.flash_job = None
+        self.ftb_job = None  # the FTB button's flashing while faded to black
+        self.ftb_bright = False
+        self.picked_urls: dict[str, str] = {}  # the address chosen in each address list (Connect tab)
         self.target_paths: list[str] = []
         self.channel_paths: list[str] = []
         self.obs_paths: list[str] = []
@@ -3281,13 +3904,34 @@ class App:
         label.pack(anchor="w", pady=(top, 6))
         return label
 
-    def url_row(self, parent, url: str, open_button: bool = True, what: str = "Link") -> None:
-        row = ttk.Frame(parent, style="Card.TFrame", padding=(12, 8))
-        row.pack(fill="x", pady=(0, 6))
+    def url_row(self, parent, url: str, open_button: bool = True, what: str = "Link",
+                qr: tuple[str, str] | None = None) -> None:
+        """A link with Copy and Open, and with qr=(title, note) a QR button that shows it as a code for a phone."""
+        row = ttk.Frame(parent, style="Card.TFrame", padding=(12, 4))
+        row.pack(fill="x", pady=(0, 5))
         ttk.Label(row, text=url, style="CardAccent.TLabel").pack(side="left")
+        if qr:
+            ttk.Button(row, text="QR", width=4, command=lambda: QRDialog(self, qr[0], url, qr[1])).pack(side="right", padx=(6, 0))
         if open_button:
             ttk.Button(row, text="Open", command=lambda: webbrowser.open(url)).pack(side="right")
         ttk.Button(row, text="Copy", command=lambda: self.copy(url, what)).pack(side="right", padx=(0, 6))
+
+    def url_picker_row(self, parent, urls: list[str], what: str = "Link", qr: tuple[str, str] | None = None) -> None:
+        """One row for several addresses: pick one in the list, then Copy, Open or show its QR code. The choice is
+        kept when the tab is refreshed."""
+        if len(urls) == 1:
+            return self.url_row(parent, urls[0], what=what, qr=qr)
+        row = ttk.Frame(parent, style="Card.TFrame", padding=(12, 4))
+        row.pack(fill="x", pady=(0, 5))
+        box = ttk.Combobox(row, state="readonly", values=urls, style="Url.TCombobox")
+        keep = self.picked_urls.get(what)
+        box.current(urls.index(keep) if keep in urls else 0)
+        box.bind("<<ComboboxSelected>>", lambda _e: self.picked_urls.__setitem__(what, box.get()))
+        if qr:
+            ttk.Button(row, text="QR", width=4, command=lambda: QRDialog(self, qr[0], box.get(), qr[1])).pack(side="right", padx=(6, 0))
+        ttk.Button(row, text="Open", command=lambda: webbrowser.open(box.get())).pack(side="right")
+        ttk.Button(row, text="Copy", command=lambda: self.copy(box.get(), what)).pack(side="right", padx=(0, 6))
+        box.pack(side="left", fill="x", expand=True, padx=(0, 10))
 
     # layout --------------------------------------------------------------------------------
     def build(self) -> None:
@@ -3305,6 +3949,8 @@ class App:
         self.status_dot.pack(side="left")
         self.power_btn = ttk.Button(status, text="Start server", style="Accent.TButton", command=self.toggle_server, width=12)
         self.power_btn.pack(side="right")
+        self.ftb_btn = ttk.Button(status, text="FTB", style="FTB.TButton", command=self.toggle_black, width=5)
+        self.ftb_btn.pack(side="right", padx=(0, 8))
         self.status_text = ttk.Label(status, text="Stopped", style="CardBold.TLabel")
         self.status_text.pack(side="left", padx=(6, 0))
         self.status_sub = ttk.Label(status, text="", style="CardMuted.TLabel")
@@ -3481,6 +4127,11 @@ class App:
         ttk.Label(tab, text="In OBS: Sources → + → Browser. Paste the URL and set the size to 1920 × 1080. "
                             "Tick “Control audio via OBS” to mix the sound in OBS.",
                   style="Muted.TLabel", wraplength=px(780), justify="left").pack(anchor="w")
+        self.dock_frame = ttk.Frame(tab)
+        self.dock_frame.pack(fill="x", pady=(8, 0))
+        ttk.Label(tab, text="OBS dock on this computer (Docks → Custom Browser Docks…). 127.0.0.1 keeps working when "
+                            "the network address changes.",
+                  style="Muted.TLabel", wraplength=px(780), justify="left").pack(anchor="w")
         self.section(tab, "PHONE REMOTE AND OTHER DEVICES")
         self.remote_frame = ttk.Frame(tab)
         self.remote_frame.pack(fill="x")
@@ -3569,7 +4220,7 @@ class App:
                                         values=[VIDEO_QUALITIES[k][0] for k in self.quality_keys])
         self.quality_box.pack(side="left", padx=(10, 0))
         self.quality_box.bind("<<ComboboxSelected>>", lambda _e: self.set_quality())
-        ttk.Label(right, text="YouTube still lowers it on slow internet. OBS reloads its sources after a change.",
+        ttk.Label(right, text="OBS reloads after a change; slow internet can lower it.",
                   style="Muted.TLabel", wraplength=px(360), justify="left").pack(anchor="w", pady=(4, 0))
 
         self.section(right, "AUTO RUN")
@@ -3577,6 +4228,7 @@ class App:
         ttk.Checkbutton(right, text="Launch when I sign in to this computer", variable=self.login_var,
                         command=self.toggle_login).pack(anchor="w")
         for key, text in (("auto_start", "Start the server when the app opens"),
+                          ("start_ftb", "Start in FTB (fade to black): nothing plays until you choose"),
                           ("start_minimized", "Start minimized when launched at sign-in"),
                           ("confirm_quit", "Ask before quitting while the server is running")):
             var = self.option_vars[key] = tk.BooleanVar()
@@ -3731,9 +4383,13 @@ class App:
             self.target_hint.configure(text="No switchable routes. In Routes, edit a route and tick “Switchable”.")
         target = self.current_target()
         state = "normal" if target else "disabled"
-        for widget in (self.play_btn, self.channel_btn, self.watch_btn, self.copy_now_btn):
+        for widget in (self.play_btn, self.channel_btn, self.watch_btn, self.copy_now_btn, self.ftb_btn):
             widget.configure(state=state)
-        if target:
+        self.update_ftb(bool(target and target.get("black")))
+        if target and target.get("black"):
+            self.now_title.configure(text="Faded to black")
+            self.now_meta.configure(text=f"Stopped: {target.get('title') or target['source']} · {self.local_url(target['path'])}")
+        elif target:
             self.now_title.configure(text=target.get("title") or target["source"])
             self.now_meta.configure(text=f"{TYPE_LABELS[target['type']]} · {target['source']} · {self.local_url(target['path'])}")
         else:
@@ -3837,28 +4493,32 @@ class App:
         self.obs_box.configure(values=[route_label(r) for r in routes])
         if routes:
             self.obs_box.current(self.obs_paths.index(old) if old in self.obs_paths else 0)
-        for frame in (self.obs_frame, self.remote_frame, self.admin_frame, self.control_frame):
+        for frame in (self.obs_frame, self.dock_frame, self.remote_frame, self.admin_frame, self.control_frame):
             for child in frame.winfo_children():
                 child.destroy()
         obs_path = self.obs_paths[self.obs_box.current()] if routes else "/youtubelink"
         if routes:
             self.url_row(self.obs_frame, self.local_url(obs_path), what="OBS URL")
+        self.url_row(self.dock_frame, self.local_url("/control"), what="OBS dock address")
 
         allow = self.store.get("allow_network")
         pin = self.store.get("pin")
         if not allow:
-            ttk.Label(self.remote_frame, text="Network access is off, so only this computer can use the remote. "
-                                              "Turn on “Allow phones and other computers” in Settings.",
-                      style="Muted.TLabel", wraplength=px(780), justify="left").pack(anchor="w", pady=(0, 6))
-            self.url_row(self.remote_frame, self.local_url("/control"), what="Remote link")
+            ttk.Label(self.remote_frame, text="Network access is off, so only this computer can use the remote (the "
+                                              "127.0.0.1 address above). Turn on “Allow phones and other computers” "
+                                              "in Settings.",
+                      style="Muted.TLabel", wraplength=px(780), justify="left").pack(anchor="w")
         elif not self.lan:
-            ttk.Label(self.remote_frame, text="No network connection found. Connect this computer to Wi-Fi or a network cable.",
-                      style="Muted.TLabel").pack(anchor="w", pady=(0, 6))
-            self.url_row(self.remote_frame, self.local_url("/control"), what="Remote link")
+            ttk.Label(self.remote_frame, text="No network connection found. Connect this computer to Wi-Fi or a network "
+                                              "cable. On this computer the 127.0.0.1 address above works.",
+                      style="Muted.TLabel", wraplength=px(780), justify="left").pack(anchor="w")
         else:
-            for ip in self.lan[:3]:
-                self.url_row(self.remote_frame, f"http://{ip}:{port}/control", what="Remote link")
+            self.url_picker_row(self.remote_frame, [f"http://{ip}:{port}/control" for ip in self.lan], what="Remote link",
+                                qr=("Phone remote", f"The phone asks for the remote PIN: {pin}" if pin else
+                                    "No PIN is set: anyone on this network can change what plays."))
             note = (f"PIN: {pin}   ·   " if pin else "No PIN: anyone on your network can change what plays.   ·   ")
+            if len(self.lan) > 1:
+                note += f"{len(self.lan)} addresses on this computer: pick the one for the phone's network   ·   "
             note += f"OBS on another computer can use http://{self.lan[0]}:{port}{obs_path}"
             ttk.Label(self.remote_frame, text=note, style="Muted.TLabel", wraplength=px(780), justify="left").pack(anchor="w")
             if sys.platform == "win32":
@@ -3867,7 +4527,8 @@ class App:
                           style="Muted.TLabel", wraplength=px(780), justify="left").pack(anchor="w")
         admin_pin = self.store.get("admin_pin")
         if allow and self.lan and admin_pin:
-            self.url_row(self.admin_frame, f"http://{self.lan[0]}:{port}/admin", what="Full control link")
+            self.url_row(self.admin_frame, f"http://{self.lan[0]}:{port}/admin", what="Full control link",
+                         qr=("Full control page", f"The phone asks for the admin PIN: {admin_pin}"))
             note = f"Admin PIN: {admin_pin}  ·  on this computer no PIN is needed."
         else:
             self.url_row(self.admin_frame, self.local_url("/admin"), what="Full control link")
@@ -4064,6 +4725,42 @@ class App:
     def clear_recent(self) -> None:
         if self.recent_items and messagebox.askyesno("Clear recent", "Clear the list of recent videos?", parent=self.root):
             self.store.clear_recent()
+
+    def toggle_black(self) -> None:
+        """FTB (fade to black) on the route in Now playing: OBS fades to black and the channel stops. Pressed again,
+        what it played before plays again. Both ask first."""
+        target = self.current_target()
+        if not target:
+            return
+        on = not target.get("black")
+        what = f"{target.get('title') or target['source']} on {target['path']}"
+        if on:
+            asked = messagebox.askyesno("Fade to black?", f"OBS fades to a black screen and {what} stops: no picture "
+                                        "and no sound.\n\nPress FTB again to bring it back.", icon="warning",
+                                        default="no", parent=self.root)
+        else:
+            asked = messagebox.askyesno("End fade to black?", f"{what} plays again in OBS.", parent=self.root)
+        if not asked:
+            return
+        route = self.store.set_black(target["path"], on)
+        self.flash(f"Faded to black on {route['path']}." if on
+                   else f"Playing again on {route['path']}: {route.get('title') or route['source']}")
+
+    def update_ftb(self, active: bool) -> None:
+        """While faded to black, the FTB button flashes."""
+        if active and not self.ftb_job:
+            self.flash_ftb()
+        elif not active and self.ftb_job:
+            self.root.after_cancel(self.ftb_job)
+            self.ftb_job = None
+            self.ftb_btn.configure(style="FTB.TButton")
+
+    def flash_ftb(self) -> None:
+        if self.closing:
+            return
+        self.ftb_bright = not self.ftb_bright
+        self.ftb_btn.configure(style="FTBFlash.TButton" if self.ftb_bright else "FTBDim.TButton")
+        self.ftb_job = self.root.after(400, self.flash_ftb)
 
     def watch_current(self) -> None:
         target = self.current_target()
@@ -4333,6 +5030,40 @@ def close_hint() -> str:
     return hint
 
 
+def started_after_update(minutes: float = 15) -> bool:
+    """True when the app quit for an update just before this start (app.log says so). Call before logging this start."""
+    try:
+        lines = (data_dir() / "app.log").read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+    except OSError:
+        return False
+    for line in reversed(lines):
+        message = line[20:]
+        if message.startswith("start,") or message.startswith("quit:"):  # the last start or quit decides
+            if not message.startswith("quit: updating to version"):
+                return False
+            try:
+                when = dt.datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                return False
+            return dt.timedelta(0) <= dt.datetime.now() - when <= dt.timedelta(minutes=minutes)
+    return False
+
+
+def apply_start_ftb(store: Store, scheduler: "Scheduler", after_update: bool) -> bool:
+    """Start in FTB: when the app starts, switchable routes start faded to black, so nothing plays until someone
+    chooses (and the schedule doesn't catch up at this start). Not after an update restart, which keeps OBS playing."""
+    if not store.get("start_ftb"):
+        return False
+    if after_update:
+        log_event("start in FTB skipped: restarted after an update, so OBS keeps playing")
+        return False
+    paths = store.black_switchable()
+    scheduler.skip_catch_up = True
+    if paths:
+        log_event(f"start in FTB: {', '.join(paths)} faded to black until something is played")
+    return True
+
+
 def stop_and_quit_running_copy() -> int:
     """`--quit`: ask the copy that is running to stop its server and close. Never opens a window; if nothing is
     running (or an old version that doesn't know --quit is), there is nothing to do."""
@@ -4352,11 +5083,14 @@ def main() -> int:
     instance = SingleInstance()
     if not instance.acquire() and SingleInstance.notify_running_copy():
         return 0  # the copy that is already running brings its window forward
+    after_update = started_after_update()  # read before this start is logged
     store = Store(data_dir() / "settings.json")
     scheduler = Scheduler(store)
     server = ServerController(store, scheduler)
 
     if args.headless or tk is None:
+        if apply_start_ftb(store, scheduler, after_update):
+            print("Start in FTB: switchable routes are faded to black until something is played.")
         if tk is None and not args.headless:
             print("Tkinter isn't installed, so the window can't open. Running the web server only.")
         for agent in legacy_mac_agents():
@@ -4386,6 +5120,7 @@ def main() -> int:
 
     prepare_windows()
     log_event(f"start, version {APP_VERSION}, {'at sign-in' if args.startup else 'opened'}, pid {os.getpid()}")
+    apply_start_ftb(store, scheduler, after_update)  # before the server starts, so OBS never shows a channel first
     if sys.platform == "win32" and getattr(sys, "frozen", False):  # the installed app, not a source checkout
         try:
             set_windows_jump_list(sys.executable)
