@@ -34,7 +34,14 @@ Windows may show "Windows protected your PC" because the installer isn't code-si
 
 ### macOS
 
-Open `YouTubeOBSServer-<version>.dmg` and drag **YouTube OBS Server** onto **Applications**. The released disk image is for Apple Silicon Macs (M1 and later). The first time, Control-click the app and choose **Open**, because it isn't notarized. Turn on auto run in the app under Settings → Auto run. To update a Mac that already has the app, see [`deploy/mac/`](deploy/mac/).
+Open `YouTubeOBSServer-<version>.dmg` and drag **YouTube OBS Server** onto **Applications**. The released disk image is for Apple Silicon Macs (M1 and later). Turn on auto run in the app under Settings → Auto run. To update a Mac that already has the app, use **Update** in the app (or see [`deploy/mac/`](deploy/mac/)); a downloaded disk image isn't needed for that.
+
+The app isn't notarized by Apple, so the first time macOS says **"YouTube OBS Server" Not Opened**:
+
+1. Press **Done** (not Move to Bin).
+2. Open **System Settings → Privacy & Security**, scroll down to *"YouTube OBS Server" was blocked…* and press **Open Anyway**, then enter the Mac's password and press **Open**. (On macOS 14 and older, Control-clicking the app and choosing **Open** also works.)
+
+Or, in Terminal: `xattr -dr com.apple.quarantine "/Applications/YouTube OBS Server.app"` (if it reports *Permission denied* for files inside the app, run `chmod -R u+w` on the app first). This is needed only once per install from a downloaded disk image; in-app updates never trigger it.
 
 ### Linux
 

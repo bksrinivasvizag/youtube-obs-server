@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.7
+
+- **Fixed in-app updates on the Mac.** The updater keeps the previous `app.py` as `app-before-update.py`; it was copied read-only (like the app's own `app.py`), so the next update couldn't replace it and stopped with *Permission denied*. The backup is now replaced and kept writable. Macs on 2.1.6 or older still run the old updater: to update them once, make the old backup writable (`chmod u+w ~/Library/Application\ Support/YouTubeOBSServer/app-before-update.py`) or install the disk image.
+- README: current macOS steps for a downloaded disk image ("Not Opened" → System Settings → Privacy & Security → **Open Anyway**; Control-click → Open no longer works on new macOS versions).
+
 ## 2.1.6
 
 - **Remote: one Play button.** The link box has no Play of its own any more: a pasted link becomes the selection ("Next: YouTube link …") and the one Play at the bottom plays the link, a channel or a recent item, whichever is selected.

@@ -112,6 +112,20 @@ try:
     check("app.py replaced", target.read_bytes() == files["app.py"])
     check("previous app.py kept", (tmp / "app-before-update.py").read_text(encoding="utf-8") == "old app\n")
     check("helper written", (tmp / "update_helper.py").exists())
+    # the Mac app's app.py is read-only, and a read-only backup from the last update used to stop every later update
+    os.chmod(target, 0o444)
+    os.chmod(tmp / "app-before-update.py", 0o444)
+    target_mode = target.stat().st_mode
+    try:
+        app.start_update(tmp / "updates" / "app.py", "app.py", NEW, 8081, target=target)
+        second_ok = True
+    except PermissionError as exc:
+        second_ok = str(exc)
+    check("updates again over a read-only backup", second_ok is True, second_ok)
+    check("the backup stays writable for the next update", os.access(tmp / "app-before-update.py", os.W_OK))
+    check("the app's own app.py keeps its permissions", target.stat().st_mode == target_mode)
+    check("the backup holds the version that was replaced", (tmp / "app-before-update.py").read_bytes() == files["app.py"])
+    os.chmod(target, 0o644)
     args = started[-1][0][0]
     command = json.loads(args[-1])
     check("helper started with version, port and the restart command", args[2] == "update_helper.py" or

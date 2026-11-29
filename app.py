@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Callable
 
 APP_NAME = "YouTube OBS Server"
-APP_VERSION = "2.1.6"
+APP_VERSION = "2.1.7"
 APP_KEY = "YouTubeOBSServer"            # settings folder, startup entry name
 APP_USER_MODEL_ID = "BrahmaKumaris.YouTubeOBSServer"
 WINDOWS_MUTEX = "YouTubeOBSServerMutex"  # the installer uses this to detect a running copy
@@ -2786,7 +2786,13 @@ def start_update(path: Path, method: str, version: str, port: int, target: Path 
         return
     target = target or Path(__file__).resolve()
     backup = data_dir() / "app-before-update.py"
+    # The Mac app's app.py is read-only and copy2 keeps that, so the backup from the last update couldn't be
+    # replaced and every later update failed with "Permission denied". Replace it, and keep the new one writable.
+    if backup.exists():
+        os.chmod(backup, backup.stat().st_mode | 0o200)
+        backup.unlink()
     shutil.copy2(target, backup)
+    os.chmod(backup, backup.stat().st_mode | 0o200)
     mode = target.stat().st_mode
     os.chmod(target, mode | 0o200)
     target.write_bytes(path.read_bytes())
