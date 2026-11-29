@@ -2,7 +2,7 @@
 ; Build it with build_windows.ps1 in the project folder, which runs PyInstaller first.
 
 #define AppName "YouTube OBS Server"
-#define AppVersion "2.1.3"
+#define AppVersion "2.1.4"
 #define AppPublisher "Brahma Kumaris"
 #define AppExe "YouTubeOBSServer.exe"
 #define AppKey "YouTubeOBSServer"

@@ -113,6 +113,8 @@ A release must contain `app.py`, `YouTubeOBSServer-Setup-<version>.exe`, `YouTub
 - **Minimize button (–):** sends the window to the taskbar.
 - **Close button (✕) while the server is running:** also sends the window to the taskbar, without asking. The server keeps running, so OBS sources and the phone remote keep working. Click the app in the taskbar to open it again.
 - **Close button (✕) with the server stopped:** quits the app. To quit while the server is running, press **Stop Server** first, then close the window.
+- **Windows taskbar menu:** right-click the app's taskbar button and choose **Stop server and close** to stop the server and quit in one step, without opening the window. (Shortcut or command line: `YouTubeOBSServer.exe --quit`.)
+- The line at the bottom of the window shows both ways to close the app.
 
 ## macOS: the menu bar icon
 

@@ -31,14 +31,16 @@ from pathlib import Path
 from typing import Callable
 
 APP_NAME = "YouTube OBS Server"
-APP_VERSION = "2.1.3"
+APP_VERSION = "2.1.4"
 APP_KEY = "YouTubeOBSServer"            # settings folder, startup entry name
 APP_USER_MODEL_ID = "BrahmaKumaris.YouTubeOBSServer"
 WINDOWS_MUTEX = "YouTubeOBSServerMutex"  # the installer uses this to detect a running copy
 DEFAULT_PORT = 8081
 INSTANCE_PORT = 47831                    # private port used only to keep a single copy running
 INSTANCE_HELLO = b"YTOBS-SHOW\n"
+INSTANCE_QUIT = b"YTOBS-QUIT\n"             # "Stop server and close" in the Windows taskbar menu
 INSTANCE_REPLY = b"YTOBS-OK\n"
+JUMP_LIST_QUIT = "Stop server and close"
 
 DEFAULT_ROUTES = [
     {"path": "/peace", "name": "TV Peace of Mind", "type": "channel", "source": "UCmw4wZ3FRso2TsS36FQ6heA"},
@@ -1252,7 +1254,8 @@ class ServerController:
 # ----------------------------------------------------------------------------------------------
 
 class SingleInstance:
-    """Keeps one copy running. A second launch asks the first one to show its window, then exits."""
+    """Keeps one copy running. A second launch asks the first one to show its window (or, with --quit, to stop the
+    server and close), then exits."""
 
     def __init__(self):
         self.sock: socket.socket | None = None
@@ -1275,7 +1278,7 @@ class SingleInstance:
         self.sock = sock
         return True
 
-    def listen(self, on_show: Callable[[], None]) -> None:
+    def listen(self, on_show: Callable[[], None], on_quit: Callable[[], None] | None = None) -> None:
         def loop():
             while self.sock:
                 try:
@@ -1285,20 +1288,26 @@ class SingleInstance:
                 with conn:
                     conn.settimeout(1)
                     try:
-                        if conn.recv(64).startswith(INSTANCE_HELLO.strip()):
-                            conn.sendall(INSTANCE_REPLY)
-                            on_show()
-                            conn.recv(16)  # let the other side close first, so this port stays free to reuse
+                        message = conn.recv(64)
+                        if message.startswith(INSTANCE_HELLO.strip()):
+                            action = on_show
+                        elif message.startswith(INSTANCE_QUIT.strip()) and on_quit:
+                            action = on_quit
+                        else:
+                            continue
+                        conn.sendall(INSTANCE_REPLY)
+                        action()
+                        conn.recv(16)  # let the other side close first, so this port stays free to reuse
                     except OSError:
                         pass
         threading.Thread(target=loop, name="single-instance", daemon=True).start()
 
     @staticmethod
-    def notify_running_copy() -> bool:
-        """True when another copy of this app answered (it will bring its window forward)."""
+    def notify_running_copy(message: bytes = INSTANCE_HELLO) -> bool:
+        """True when another copy of this app answered (it will bring its window forward, or quit)."""
         try:
             with socket.create_connection(("127.0.0.1", INSTANCE_PORT), timeout=1.5) as conn:
-                conn.sendall(INSTANCE_HELLO)
+                conn.sendall(message)
                 return conn.recv(64).startswith(INSTANCE_REPLY.strip())
         except OSError:
             return False
@@ -2331,7 +2340,7 @@ class App:
         store.listeners.append(lambda reason: self.events.put(("changed", reason)))
         scheduler.listeners.append(lambda message: self.events.put(("flash", message)))
         if instance.sock:
-            instance.listen(lambda: self.events.put(("show", None)))
+            instance.listen(lambda: self.events.put(("show", None)), lambda: self.events.put(("quit", None)))
         threading.Thread(target=self.load_lan, daemon=True).start()
         self.refresh_all({"reset"})
         start = at_login or store.get("auto_start")
@@ -2361,6 +2370,8 @@ class App:
                     reasons.add(payload)
                 elif kind == "show":
                     self.show_window()
+                elif kind == "quit":
+                    self.shutdown_now(f"quit: {JUMP_LIST_QUIT} (taskbar menu)")
                 elif kind == "call":
                     payload()
                 elif kind == "flash":
@@ -2602,7 +2613,7 @@ class App:
         self.message.configure(text=message, style="Bad.TLabel" if bad else "Good.TLabel")
         if self.flash_job:
             self.root.after_cancel(self.flash_job)
-        self.flash_job = self.root.after(5000, lambda: self.message.configure(text=""))
+        self.flash_job = self.root.after(5000, lambda: self.message.configure(text=close_hint(), style="Muted.TLabel"))
 
     def copy(self, text: str, what: str = "Link") -> None:
         self.root.clipboard_clear()
@@ -2663,8 +2674,8 @@ class App:
         self.build_settings()
 
         footer = ttk.Frame(outer)
-        footer.pack(fill="x", pady=(6, 0))
-        self.message = ttk.Label(footer, text="", style="Good.TLabel")
+        footer.pack(side="bottom", fill="x", pady=(6, 0), before=self.notebook)  # packed first, so never cut off
+        self.message = ttk.Label(footer, text=close_hint(), style="Muted.TLabel")  # messages show here for 5 s
         self.message.pack(side="left")
         ttk.Label(footer, text=f"Version {APP_VERSION}", style="Muted.TLabel").pack(side="right")
         self.footer_update_btn = ttk.Button(footer, text="Update", style="Accent.TButton", command=self.install_update)
@@ -3540,11 +3551,121 @@ def prepare_windows() -> None:
             pass
 
 
+def set_windows_jump_list(exe: str, app_id: str = APP_USER_MODEL_ID) -> None:
+    """Adds "Stop server and close" to the menu that opens when the app's taskbar button is right-clicked.
+
+    The item starts `exe --quit`, which asks the running copy to stop its server and close. Windows keeps the menu
+    for the app's AppUserModelID (also on its Start menu and pinned taskbar shortcuts), so setting it once per start is
+    enough. Uses the shell's COM interfaces through ctypes. Raises OSError if Windows refuses.
+    """
+    import ctypes
+    from ctypes import POINTER, byref, c_int, c_uint, c_ushort, c_void_p, c_wchar_p
+
+    ole32 = ctypes.OleDLL("ole32")
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("data1", ctypes.c_uint32), ("data2", ctypes.c_uint16), ("data3", ctypes.c_uint16),
+                    ("data4", ctypes.c_ubyte * 8)]
+
+    class PROPERTYKEY(ctypes.Structure):
+        _fields_ = [("fmtid", GUID), ("pid", ctypes.c_uint32)]
+
+    class PROPVARIANT(ctypes.Structure):  # only the string (VT_LPWSTR) form is used
+        _fields_ = [("vt", c_ushort), ("reserved1", c_ushort), ("reserved2", c_ushort), ("reserved3", c_ushort),
+                    ("text", c_wchar_p), ("padding", c_void_p)]
+
+    def guid(text: str) -> GUID:
+        value = GUID()
+        ole32.CLSIDFromString(c_wchar_p("{" + text + "}"), byref(value))
+        return value
+
+    def call(obj: c_void_p, index: int, *types):
+        """Method `index` of the COM object's interface (0-2 are QueryInterface, AddRef, Release)."""
+        table = ctypes.cast(obj, POINTER(POINTER(c_void_p))).contents
+        function = ctypes.WINFUNCTYPE(ctypes.HRESULT, c_void_p, *types)(table[index])
+        return lambda *args: function(obj, *args)
+
+    def create(clsid: str, iid: str) -> c_void_p:
+        obj = c_void_p()
+        ole32.CoCreateInstance(byref(guid(clsid)), None, 1, byref(guid(iid)), byref(obj))  # 1 = in-process
+        return obj
+
+    def query(obj: c_void_p, iid: str) -> c_void_p:
+        other = c_void_p()
+        call(obj, 0, POINTER(GUID), POINTER(c_void_p))(byref(guid(iid)), byref(other))
+        return other
+
+    try:
+        ole32.CoInitialize(None)
+    except OSError:
+        pass  # COM is already set up on this thread in another mode; that's fine for these objects
+    made: list[c_void_p] = []
+    try:
+        # IShellLinkW: the item that starts "<exe> --quit"
+        link = create("00021401-0000-0000-C000-000000000046", "000214F9-0000-0000-C000-000000000046")
+        made.append(link)
+        call(link, 20, c_wchar_p)(exe)                       # SetPath
+        call(link, 11, c_wchar_p)("--quit")                  # SetArguments
+        call(link, 7, c_wchar_p)("Stop the server and close the app. OBS sources and the phone remote stop "
+                                 "working until it is opened again.")  # SetDescription (the tooltip)
+        call(link, 17, c_wchar_p, c_int)(exe, 0)             # SetIconLocation
+        properties = query(link, "886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")  # IPropertyStore
+        made.append(properties)
+        title_key = PROPERTYKEY(guid("F29F85E0-4FF9-1068-AB91-08002B27B3D9"), 2)  # PKEY_Title
+        title = PROPVARIANT(vt=31, text=JUMP_LIST_QUIT)      # 31 = VT_LPWSTR
+        call(properties, 6, POINTER(PROPERTYKEY), POINTER(PROPVARIANT))(byref(title_key), byref(title))  # SetValue
+        call(properties, 7)()                                # Commit
+
+        # IObjectCollection holding the one task, passed on as an IObjectArray
+        tasks = create("2D3468C1-36A7-43B6-AC24-D3F02FD9607A", "5632B1A4-E38A-400A-928A-D4CD63230295")
+        made.append(tasks)
+        call(tasks, 5, c_void_p)(link)                       # AddObject
+        task_array = query(tasks, "92CA9DCD-5622-4BBA-A805-5E9F541BD8C9")
+        made.append(task_array)
+
+        # ICustomDestinationList: replace the app's menu with these tasks
+        menu = create("77F10CF0-3DB5-4966-B520-B7C54FD35ED6", "6332DEBF-87B5-4670-90C0-5E57B408A49E")
+        made.append(menu)
+        call(menu, 3, c_wchar_p)(app_id)                     # SetAppID
+        slots, removed = c_uint(), c_void_p()
+        call(menu, 4, POINTER(c_uint), POINTER(GUID), POINTER(c_void_p))(
+            byref(slots), byref(guid("92CA9DCD-5622-4BBA-A805-5E9F541BD8C9")), byref(removed))  # BeginList
+        if removed:
+            made.append(removed)
+        call(menu, 7, c_void_p)(task_array)                  # AddUserTasks
+        call(menu, 8)()                                      # CommitList
+    finally:
+        for obj in reversed(made):
+            if obj:
+                call(obj, 2)()                               # Release
+
+
+def close_hint() -> str:
+    """The line at the bottom of the window between messages: how to close the app (Windows and Linux; on a Mac,
+    Quit is in the menu bar menu)."""
+    if sys.platform == "darwin":
+        return ""
+    hint = "To close the app:   1. Stop server, then ✕"
+    if sys.platform == "win32":
+        hint += f"     2. Right-click the taskbar icon → {JUMP_LIST_QUIT}"
+    return hint
+
+
+def stop_and_quit_running_copy() -> int:
+    """`--quit`: ask the copy that is running to stop its server and close. Never opens a window; if nothing is
+    running (or an old version that doesn't know --quit is), there is nothing to do."""
+    SingleInstance.notify_running_copy(INSTANCE_QUIT)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=f"{APP_NAME} {APP_VERSION}")
     parser.add_argument("--startup", action="store_true", help="started automatically at sign-in")
     parser.add_argument("--headless", action="store_true", help="run only the web server, without a window")
+    parser.add_argument("--quit", action="store_true", help="stop the server and close the copy that is running")
     args, _unknown = parser.parse_known_args()  # macOS can add its own arguments
+    if args.quit:
+        return stop_and_quit_running_copy()
 
     instance = SingleInstance()
     if not instance.acquire() and SingleInstance.notify_running_copy():
@@ -3583,6 +3704,11 @@ def main() -> int:
 
     prepare_windows()
     log_event(f"start, version {APP_VERSION}, {'at sign-in' if args.startup else 'opened'}, pid {os.getpid()}")
+    if sys.platform == "win32" and getattr(sys, "frozen", False):  # the installed app, not a source checkout
+        try:
+            set_windows_jump_list(sys.executable)
+        except Exception as exc:  # noqa: BLE001
+            log_event(f"couldn't add \"{JUMP_LIST_QUIT}\" to the taskbar menu: {exc}")
     root = tk.Tk()
     App(root, store, server, scheduler, instance, args.startup)
     root.mainloop()

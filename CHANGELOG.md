@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.1.4
+
+- **"Stop server and close" in the Windows taskbar menu:** right-click the app's taskbar button to stop the server and quit without opening the window. It runs `YouTubeOBSServer.exe --quit`, which asks the running copy to stop and close.
+- **How to close the app** is shown at the bottom of the window (Windows and Linux). Status messages appear there for 5 seconds, then the line comes back.
+- The bottom row of the window (messages, version, Update button) is no longer cut off when the window is short.
+
 ## 2.1.3
 
 - **Close button on Windows and Linux:** while the server is running, closing the window now sends it to the taskbar without asking, so OBS and the phone remote keep working. With the server stopped it quits, as before. The Mac is unchanged.
