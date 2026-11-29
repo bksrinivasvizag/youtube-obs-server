@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.6
 
 - **Remote: one Play button.** The link box has no Play of its own any more: a pasted link becomes the selection ("Next: YouTube link …") and the one Play at the bottom plays the link, a channel or a recent item, whichever is selected.
 - **QR codes** for the phone remote and the full control page: a **QR** button on their rows on the Connect tab opens a large code to scan with a phone, with the address and the PIN to type. Made inside the app (no internet); the PIN isn't inside the code.
