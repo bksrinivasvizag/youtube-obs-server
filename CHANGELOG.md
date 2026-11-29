@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.1.5
+
+- **New remote page (phone and OBS dock):** a compact layout made for narrow OBS custom browser docks and phones. A slim Now playing bar at the top, "Play a YouTube link" above the lists, and Channels and Recent each scrolling in their own box.
+- **Select, then Play:** tapping a channel or recent item only selects it; it plays when **Play** in the bottom bar is pressed, so a stray tap never changes what's live. Clear (or tapping it again) cancels. "Already playing" for what's on air. Keys: ↑/↓, Enter, Esc.
+- The page fits the dock or phone screen (only the lists scroll), keeps its scroll position and selection through updates, and shows a banner when it can't reach the app. A "YOUTUBE / OBS – Remote" title line at the top; the link box says "Paste YouTube link here".
+- **Full control page** at `/admin`: Play, Routes, Schedule and Settings tabs for phones and other computers on the network. Everything the app window can change except the port and network access. Opens without a PIN on the computer running the app; other devices need the new **admin PIN** (Settings → Server), which must differ from the remote PIN. The page refuses requests from other websites. The link is on the Connect tab.
+- Settings tab: **Updates** moved to the right column, so the left column (server, PINs, text size, data) is no longer cut off at the bottom of the window.
+
 ## 2.1.4
 
 - **"Stop server and close" in the Windows taskbar menu:** right-click the app's taskbar button to stop the server and quit without opening the window. It runs `YouTubeOBSServer.exe --quit`, which asks the running copy to stop and close.

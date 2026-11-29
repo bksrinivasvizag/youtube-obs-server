@@ -8,7 +8,8 @@ It runs on Windows, macOS and Linux, and needs only Python 3.10+ and its standar
 
 - **Routes:** each route is a web address on this computer that OBS can show: a channel's current live stream, a video, or a playlist. Add, edit, reorder, import and export them.
 - **Switchable routes:** change what `/youtubelink` (or any route marked "Switchable") plays from the app, a phone, a Stream Deck or a schedule. OBS switches within about a second, without refreshing the source.
-- **Phone remote** at `http://<this computer>:<port>/control`, protected by a PIN.
+- **Phone remote** at `http://<this computer>:<port>/control`, protected by a PIN. Also works as an OBS dock.
+- **Full control page** at `http://<this computer>:<port>/admin`: routes, schedule, player options, PINs and updates from any device on your network, protected by a separate admin PIN.
 - **Schedule:** switch a route to a channel or link at set times and days.
 - **Player options:** autoplay, start muted, controls, loop, captions, and **video quality** (Automatic, 4K, 1440p, 1080p, 720p, 480p, 360p).
 - **Text size** from 100% to 200%.
@@ -76,7 +77,8 @@ The default routes:
 ## Change what plays
 
 - **In the app (Now playing tab):** paste a link and press **Play**, pick a channel and press **Play channel**, or double-click a recent item.
-- **From a phone:** open the remote link from the **Connect** tab (for example `http://192.168.1.20:8081/control`) and enter the PIN once.
+- **From a phone:** open the remote link from the **Connect** tab (for example `http://192.168.1.20:8081/control`) and enter the PIN once. Paste a link and press **Play**, or tap a channel or recent item to select it and press **Play** in the bar at the bottom. Tapping only selects, so a stray tap never changes what's live; tap the item again, or press **Clear**, to cancel.
+- **From an OBS dock:** in OBS choose **Docks → Custom Browser Docks…**, add `http://127.0.0.1:8081/control` (use this computer's port) and press **Apply**. On the same computer no PIN is needed. Keys: ↑/↓ select, Enter plays, Esc clears.
 - **From a Stream Deck or shortcut:** use the control link from the Connect tab, for example
   `http://127.0.0.1:8081/set?route=/youtubelink&pin=1234&link=VIDEO_ID`
   or `channel=/murlis` instead of `link=`. On a Stream Deck, use **Website** with **GET request in background**.
@@ -86,7 +88,7 @@ Only switchable routes can be changed this way; by default that's `/youtubelink`
 
 ## Settings
 
-- **Server:** port (default 8081), "Allow phones and other computers on my network", remote PIN (4–12 letters or numbers; empty for no PIN).
+- **Server:** port (default 8081), "Allow phones and other computers on my network", remote PIN (4–12 letters or numbers; empty for no PIN), and admin PIN for the full control page (empty: only this computer can open it).
 - **Text size:** 100–200%. Shortcuts: ⌘/Ctrl **+**, **−**, and **0** to reset. Macs start at 130%, because Tk on macOS draws 1 pixel per point.
 - **Player:** play automatically, start muted, show player controls, loop, captions, update OBS automatically, and **video quality**. YouTube picks its quality from the player's size, so a fixed quality gives the player that size and scales it to fill the page. YouTube still goes lower when the internet is slow, and can't go higher than the stream offers.
 - **Auto run:** launch at sign-in, start the server when the app opens, start minimized, ask before quitting, and (macOS) show only in the menu bar.
@@ -107,6 +109,19 @@ When a newer version exists, **Update to x.y.z** appears in the window, in Setti
 The restart takes a few seconds; video already playing in OBS keeps playing. With **Install new versions automatically at 03:00** on, it updates by itself at that time without asking. Every step is written to `app.log`.
 
 A release must contain `app.py`, `YouTubeOBSServer-Setup-<version>.exe`, `YouTubeOBSServer-<version>.dmg` and `SHA256SUMS.txt`, and be tagged `v<version>`.
+
+## Full control page
+
+Open `http://<this computer>:<port>/admin` (the link is on the **Connect** tab) to change everything from a phone, tablet or another computer on the same network:
+
+- **Play:** what plays on each switchable route (a link, a channel live, or a recent item), and clear the recent list.
+- **Routes:** add, edit, delete and reorder routes, mark them switchable, and copy their OBS addresses.
+- **Schedule:** turn the schedule on or off, add, edit, delete, switch on or off and play items now.
+- **Settings:** player options and video quality, the remote PIN, the admin PIN, and update options.
+
+The port and network access are changed only in the app itself, because changing them would cut the page off.
+
+**Who can use it:** on the computer running the app, no PIN is asked. Phones and other computers need the **admin PIN**, which is set in the app under Settings → Server and must be different from the remote PIN. People with only the remote PIN can change what plays, nothing else. Without an admin PIN, only the computer running the app can open the page. Five wrong PINs block that device for a minute, and the page refuses requests from other websites.
 
 ## Closing the window (Windows and Linux)
 

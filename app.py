@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Callable
 
 APP_NAME = "YouTube OBS Server"
-APP_VERSION = "2.1.4"
+APP_VERSION = "2.1.5"
 APP_KEY = "YouTubeOBSServer"            # settings folder, startup entry name
 APP_USER_MODEL_ID = "BrahmaKumaris.YouTubeOBSServer"
 WINDOWS_MUTEX = "YouTubeOBSServerMutex"  # the installer uses this to detect a running copy
@@ -68,7 +68,7 @@ VIDEO_QUALITIES = {  # key: (label, player width, player height, vq hint)
     "360": ("360p (uses the least internet)", 640, 360, "medium"),
 }
 TYPE_LABELS = {"channel": "Live channel", "video": "Video", "playlist": "Playlist"}
-RESERVED_PATHS = {"/", "/control", "/api", "/set", "/health", "/favicon.ico", "/icon.png"}
+RESERVED_PATHS = {"/", "/control", "/admin", "/api", "/set", "/health", "/favicon.ico", "/icon.png"}
 MAX_RECENT = 12
 DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
@@ -408,6 +408,7 @@ def default_settings() -> dict:
         "port": DEFAULT_PORT,
         "allow_network": True,
         "pin": new_pin(),
+        "admin_pin": "",  # opens the full control page (/admin) on other devices; empty = only on this computer
         "auto_start": True,
         "start_minimized": True,
         "confirm_quit": True,
@@ -477,9 +478,10 @@ class Store:
                     "update_auto_install"):
             if isinstance(raw.get(key), bool):
                 data[key] = raw[key]
-        pin = raw.get("pin")
-        if isinstance(pin, str) and (pin == "" or PIN_RE.fullmatch(pin)):
-            data["pin"] = pin
+        for key in ("pin", "admin_pin"):
+            pin = raw.get(key)
+            if isinstance(pin, str) and (pin == "" or PIN_RE.fullmatch(pin)):
+                data[key] = pin
         if isinstance(raw.get("player"), dict):
             for key, default in DEFAULT_PLAYER.items():
                 value = raw["player"].get(key)
@@ -545,15 +547,15 @@ class Store:
                 pass
 
     # changes -------------------------------------------------------------------------------
-    def update(self, **values) -> None:
+    def update(self, reason: str = "settings", **values) -> None:
         with self.lock:
             self.data.update(values)
-        self._commit("settings")
+        self._commit(reason)
 
-    def update_player(self, **values) -> None:
+    def update_player(self, reason: str = "player", **values) -> None:
         with self.lock:
             self.data["player"].update(values)
-        self._commit("player")
+        self._commit(reason)
 
     def replace_routes(self, routes: list[dict]) -> None:
         clean, problems = normalize_routes(routes)
@@ -896,54 +898,93 @@ CONTROL_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#101827"><title>YouTube OBS Remote</title><link rel="icon" href="/icon.png">
 <style>
-:root{--bg:#101827;--card:#1b293b;--line:#2b3c52;--text:#f2f6fc;--muted:#9badc4;--accent:#59d2b0;--bad:#ffaaa0}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-main{max-width:580px;margin:0 auto;padding:22px 16px 60px}.k{color:var(--accent);font-size:12px;font-weight:700;letter-spacing:.12em}
-h1{font-size:25px;margin:4px 0 6px}.label{display:block;color:var(--muted);font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin:20px 0 8px}
-.card{background:var(--card);border-radius:14px;padding:14px}select,input{width:100%;font:inherit;color:var(--text);background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
-.row{display:flex;gap:8px}.row input{flex:1;min-width:0}button{font:inherit;font-weight:700;border:0;border-radius:12px;padding:12px 16px;background:#29384c;color:var(--text);cursor:pointer}
-button.primary{background:var(--accent);color:#09231c}button:disabled{opacity:.55}
-.now{display:flex;gap:12px;align-items:center}.thumb{width:120px;aspect-ratio:16/9;border-radius:8px;background:#0b1220 center/cover no-repeat;flex:none;display:grid;place-items:center;color:var(--muted);font-size:12px;font-weight:700;letter-spacing:.08em}
-.title{font-weight:700;overflow-wrap:anywhere}.muted{color:var(--muted);font-size:14px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:8px}.grid button{text-align:left;background:var(--card);font-weight:600}
-.grid button small{display:block;color:var(--muted);font-weight:500}.grid button.on{box-shadow:inset 0 0 0 2px var(--accent)}
-.list button{display:flex;gap:10px;align-items:center;width:100%;text-align:left;background:var(--card);margin-bottom:8px;font-weight:600;padding:8px}.list .thumb{width:84px}
-#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:#0b1220;border:1px solid var(--line);padding:11px 16px;border-radius:12px;opacity:0;transition:opacity .2s;max-width:92%;pointer-events:none}
-#toast.show{opacity:1}#toast.bad{color:var(--bad)}.hidden{display:none!important}.foot{color:var(--muted);font-size:13px;margin-top:26px;overflow-wrap:anywhere}
+:root{--bg:#101827;--card:#1b293b;--line:#2b3c52;--text:#f2f6fc;--muted:#9badc4;--accent:#59d2b0;--sel:#24466e;--seltext:#d8e9ff;--live:#ff7a6e;--bad:#ffaaa0}
+*{box-sizing:border-box}html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.35 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-tap-highlight-color:transparent}
+main{max-width:640px;height:100vh;height:100dvh;margin:0 auto;padding:10px 12px calc(10px + env(safe-area-inset-bottom));display:flex;flex-direction:column}
+.label{display:block;flex:none;color:var(--muted);font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin:14px 0 6px}
+.card{background:var(--card);border-radius:12px;padding:12px}.hidden{display:none!important}
+select,input{width:100%;font:inherit;color:var(--text);background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+button{font:inherit;font-weight:700;border:0;border-radius:10px;padding:10px 16px;background:#29384c;color:var(--text);cursor:pointer}
+button.primary{background:var(--accent);color:#09231c}button:disabled{opacity:.5;cursor:default}
+.row{display:flex;gap:8px;flex:none}.row input{flex:1;min-width:0}.muted{color:var(--muted);font-size:13px}
+.grow{flex:1;min-width:0}.one{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.now{display:flex;align-items:center;gap:10px;background:var(--card);border-radius:12px;padding:10px 12px;flex:none}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--accent);flex:none}.dot.off{background:var(--bad)}
+.badge{flex:none;font-size:12px;font-weight:700;border-radius:6px;padding:2px 7px;background:#29384c;color:var(--muted)}.badge.live{background:#4a2026;color:var(--live)}
+.top{flex:none;display:flex;align-items:baseline;gap:6px;margin:0 0 8px}.k{color:var(--accent);font-size:12px;font-weight:700;letter-spacing:.12em}.ttl{font-weight:700}
+#offline{flex:none;background:#3a1d22;color:var(--bad);border-radius:10px;padding:8px 12px;font-size:14px;margin-bottom:8px}
+#app{flex:1;min-height:0;display:flex;flex-direction:column}
+.list{flex:0 1 auto;min-height:44px;overflow-y:auto;overscroll-behavior:contain;background:var(--card);border:1px solid var(--line);border-radius:12px;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.list.more{-webkit-mask-image:linear-gradient(#000 calc(100% - 24px),transparent);mask-image:linear-gradient(#000 calc(100% - 24px),transparent)}
+.item{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:none;border-radius:0;border-bottom:1px solid var(--line);padding:9px 12px;font-weight:600}
+.item:last-child{border-bottom:0}.item:hover{background:#22344a}.item:focus-visible{outline:2px solid var(--seltext);outline-offset:-2px}
+.ic{width:16px;flex:none;text-align:center;color:var(--muted)}.tag{flex:none;font-size:12px;font-weight:600;color:var(--muted)}
+.item.on,.item.on .ic,.item.on .tag{color:var(--accent)}
+.item.sel,.item.sel .ic,.item.sel .tag{background:var(--sel);color:var(--seltext)}
+.playbar{flex:none;display:flex;align-items:center;gap:8px;margin-top:auto;padding-top:12px}
+#pick{font-weight:600}#pick.armed{color:var(--seltext)}
+#toast{position:fixed;left:50%;top:12px;transform:translateX(-50%);background:#0b1220;border:1px solid var(--line);padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .2s;max-width:92%;pointer-events:none;z-index:2}
+#toast.show{opacity:1}#toast.bad{color:var(--bad)}
+@media (pointer:coarse){.item{padding:13px 14px}button{padding:12px 18px}}
 </style></head><body><main>
-<div class="k">YOUTUBE / OBS</div><h1>Remote</h1><div class="muted" id="sub">Change what plays in OBS.</div>
-<div id="pinbox" class="card hidden" style="margin-top:18px"><div class="title">Enter the PIN</div>
+<div class="top"><span class="k">YOUTUBE / OBS</span><span class="ttl">– Remote</span></div>
+<div id="offline" class="hidden">Can’t reach YouTube OBS Server. Retrying…</div>
+<div id="pinbox" class="card hidden"><div style="font-weight:700">Enter the PIN</div>
 <p class="muted">The PIN is shown in the YouTube OBS Server app on the Connect tab.</p>
 <form id="pinform" class="row"><input id="pin" inputmode="numeric" autocomplete="off" placeholder="PIN"><button class="primary">OK</button></form></div>
-<div id="nobox" class="card hidden" style="margin-top:18px">No route can be changed from the remote yet. In the app, open Routes, edit a route and tick “Switchable”.</div>
+<div id="nobox" class="card hidden">No route can be changed from the remote yet. In the app, open Routes, edit a route and tick “Switchable”.</div>
 <div id="app" class="hidden">
+ <div class="now" id="now"><span class="dot" id="dot"></span><div class="grow"><div class="one" style="font-weight:700" id="nowtitle"></div><div class="one muted" id="nowmeta"></div></div><span class="badge" id="nowbadge"></span></div>
+ <div class="muted" id="next" style="margin-top:6px"></div>
  <div id="targetwrap"><span class="label">Route</span><select id="target"></select></div>
- <span class="label">Now playing</span>
- <div class="card now"><div class="thumb" id="nowthumb"></div><div><div class="title" id="nowtitle"></div><div class="muted" id="nowmeta"></div></div></div>
- <div class="muted" id="next" style="margin-top:8px"></div>
  <span class="label">Play a YouTube link</span>
- <form id="form" class="row"><input id="link" placeholder="Video, playlist or channel link" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="primary" id="play">Play</button></form>
- <div id="chanwrap"><span class="label">Play a channel live</span><div class="grid" id="channels"></div></div>
- <div id="recentwrap"><span class="label">Recent</span><div class="list" id="recent"></div></div>
- <div class="foot" id="foot"></div>
+ <form id="form" class="row"><input id="link" placeholder="Paste YouTube link here" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="primary" id="play">Play</button></form>
+ <span class="label chanwrap">Channels</span><div class="list chanwrap" id="channels"></div>
+ <span class="label recentwrap">Recent</span><div class="list recentwrap" id="recent"></div>
+ <div class="playbar"><div class="grow one muted" id="pick"></div><button type="button" id="clear">Clear</button><button type="button" class="primary" id="go">Play</button></div>
 </div><div id="toast"></div></main>
 <script>
 (function () {
+  // Tap a channel or recent item to select it; it plays only when Play in the bottom bar is pressed.
   var $ = function (id) { return document.getElementById(id); };
-  var KEY = 'ytobs_pin', state = null, busy = false, pin = '', lastSig = '';
+  var KEY = 'ytobs_pin', state = null, busy = false, pin = '', lastSig = '', sel = null, items = [];
   try { pin = localStorage.getItem(KEY) || ''; } catch (e) {}
   function savePin(v) { pin = v; try { v ? localStorage.setItem(KEY, v) : localStorage.removeItem(KEY); } catch (e) {} }
   function toast(msg, bad) {
     var t = $('toast'); t.textContent = msg; t.className = 'show' + (bad ? ' bad' : '');
     clearTimeout(toast.timer); toast.timer = setTimeout(function () { t.className = bad ? 'bad' : ''; }, 3800);
   }
-  function thumb(el, item) {
-    var url = item.type === 'video' ? 'https://i.ytimg.com/vi/' + encodeURIComponent(item.source) + '/mqdefault.jpg' : '';
-    el.style.backgroundImage = url ? 'url("' + url + '")' : 'none';
-    el.textContent = url ? '' : (item.type === 'channel' ? 'LIVE' : 'PLAYLIST');
-  }
   function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
   function target() { return $('target').value; }
+  function current() { var p = target(); return state.routes.filter(function (x) { return x.path === p; })[0]; }
+  function isOn(it) { var r = current(); return !!r && r.type === it.type && r.source === it.source; }
+  function fade(box) { box.classList.toggle('more', box.scrollTop + box.clientHeight < box.scrollHeight - 2); }
+  function fill(box, list) {
+    var top = box.scrollTop, focused = document.activeElement && document.activeElement.getAttribute('data-key');
+    box.innerHTML = '';
+    list.forEach(function (it) {
+      var on = isOn(it), picked = !!sel && sel.key === it.key;
+      var b = el('button', 'item' + (on ? ' on' : '') + (picked ? ' sel' : ''));
+      b.type = 'button'; b.setAttribute('data-key', it.key); b.setAttribute('aria-pressed', picked ? 'true' : 'false');
+      b.appendChild(el('span', 'ic', picked ? '✓' : on ? '●' : '▷'));
+      var name = el('span', 'grow one', it.name); name.title = it.name; b.appendChild(name);
+      if (on) b.appendChild(el('span', 'tag', 'On air')); else if (it.sub) b.appendChild(el('span', 'tag', it.sub));
+      b.onclick = function () { choose(it); };
+      box.appendChild(b);
+      if (focused === it.key) { try { b.focus({preventScroll: true}); } catch (e) { b.focus(); } }
+    });
+    box.scrollTop = top; fade(box);
+  }
+  function updateBar() {
+    var pick = $('pick'), go = $('go');
+    $('clear').classList.toggle('hidden', !sel);
+    if (!sel) { pick.textContent = 'Select, then press Play'; pick.className = 'grow one muted'; go.disabled = true; go.textContent = 'Play'; return; }
+    var on = isOn(sel);
+    pick.textContent = (on ? 'Already playing: ' : 'Next: ') + sel.name; pick.title = sel.name;
+    pick.className = 'grow one' + (on ? ' muted' : ' armed');
+    go.disabled = busy || on; go.textContent = busy ? 'Playing…' : 'Play';
+  }
   function render() {
     var routes = state.routes, sw = routes.filter(function (r) { return r.switchable; });
     var locked = state.pinRequired && !pin;
@@ -951,60 +992,94 @@ button.primary{background:var(--accent);color:#09231c}button:disabled{opacity:.5
     $('nobox').classList.toggle('hidden', locked || sw.length > 0);
     $('app').classList.toggle('hidden', locked || sw.length === 0);
     if (locked || !sw.length) return;
-    var sel = $('target'), chosen = sel.value;
-    $('next').textContent = state.next ? 'Next scheduled change: ' + state.next : '';
-    var sig = JSON.stringify([routes, state.recent]);
-    if (sig === lastSig) return;
-    lastSig = sig;
-    sel.innerHTML = '';
-    sw.forEach(function (r) { var o = el('option', '', r.name + '  (' + r.path + ')'); o.value = r.path; sel.appendChild(o); });
+    var box = $('target'), chosen = box.value, opts = JSON.stringify(sw.map(function (r) { return [r.path, r.name]; }));
+    if (box.getAttribute('data-sig') !== opts) {
+      box.innerHTML = '';
+      sw.forEach(function (r) { var o = el('option', '', r.name + '  (' + r.path + ')'); o.value = r.path; box.appendChild(o); });
+      box.setAttribute('data-sig', opts);
+    }
     if (!sw.some(function (r) { return r.path === chosen; })) {
       chosen = sw.some(function (r) { return r.path === '/youtubelink'; }) ? '/youtubelink' : sw[0].path;
     }
-    sel.value = chosen;
+    box.value = chosen;
     $('targetwrap').classList.toggle('hidden', sw.length < 2);
-    var r = sw.filter(function (x) { return x.path === chosen; })[0];
-    thumb($('nowthumb'), r);
+    var r = current();
     $('nowtitle').textContent = r.title || r.source;
     $('nowmeta').textContent = r.typeLabel + ' · ' + r.path;
-    var box = $('channels'); box.innerHTML = '';
-    var chans = routes.filter(function (x) { return x.type === 'channel' && !x.switchable; });
-    chans.forEach(function (c) {
-      var b = el('button', r.type === 'channel' && r.source === c.source ? 'on' : '', c.name);
-      b.appendChild(el('small', '', r.type === 'channel' && r.source === c.source ? 'Playing now' : c.path));
-      b.onclick = function () { send({path: target(), channel: c.path}); }; box.appendChild(b);
+    $('now').title = 'OBS browser source for this route: ' + location.protocol + '//' + location.host + r.path;
+    $('nowbadge').textContent = r.type === 'channel' ? 'Live' : r.typeLabel;
+    $('nowbadge').className = 'badge' + (r.type === 'channel' ? ' live' : '');
+    $('next').textContent = state.next ? 'Next scheduled change: ' + state.next : '';
+    $('next').classList.toggle('hidden', !state.next);
+    var chans = routes.filter(function (x) { return x.type === 'channel' && !x.switchable; }).map(function (c) {
+      return {key: 'ch:' + c.path, name: c.name, type: 'channel', source: c.source, sub: '', body: {channel: c.path}};
     });
-    $('chanwrap').classList.toggle('hidden', !chans.length);
-    var list = $('recent'); list.innerHTML = '';
-    state.recent.forEach(function (item) {
-      var b = el('button'), t = el('div', 'thumb'); thumb(t, item); b.appendChild(t);
-      var d = el('div'); d.appendChild(el('div', 'title', item.title || item.source)); d.appendChild(el('div', 'muted', item.typeLabel));
-      b.appendChild(d); b.onclick = function () { send({path: target(), link: item.source}); }; list.appendChild(b);
+    var recent = state.recent.map(function (i) {
+      return {key: 'rc:' + i.type + ':' + i.source, name: i.title || i.source, type: i.type, source: i.source,
+              sub: i.typeLabel, body: {link: i.source}};
     });
-    $('recentwrap').classList.toggle('hidden', !state.recent.length);
-    $('foot').textContent = 'OBS browser source for this route: ' + location.protocol + '//' + location.host + chosen;
+    items = chans.concat(recent);
+    if (sel && !items.some(function (it) { return it.key === sel.key; })) sel = null;  // no longer in the lists
+    var sig = JSON.stringify([chans, recent, r.type, r.source, sel && sel.key]);
+    if (sig !== lastSig) { lastSig = sig; fill($('channels'), chans); fill($('recent'), recent); }
+    [].forEach.call(document.querySelectorAll('.chanwrap'), function (e) { e.classList.toggle('hidden', !chans.length); });
+    [].forEach.call(document.querySelectorAll('.recentwrap'), function (e) { e.classList.toggle('hidden', !recent.length); });
+    updateBar();
   }
+  function choose(it) { sel = sel && sel.key === it.key ? null : it; render(); }
+  function clearSel() { if (sel) { sel = null; render(); } }
+  function setOnline(ok) { $('offline').classList.toggle('hidden', ok); $('dot').classList.toggle('off', !ok); }
   function load() {
-    fetch('/api/state', {cache: 'no-store'}).then(function (r) { return r.json(); })
-      .then(function (d) { state = d; render(); })
-      .catch(function () { toast('Can’t reach the server. Is it running?', true); });
+    fetch('/api/state', {cache: 'no-store'}).then(function (r) { if (!r.ok) throw new Error(); return r.json(); })
+      .then(function (d) { state = d; setOnline(true); render(); })
+      .catch(function () { setOnline(false); });
   }
   function post(url, body) {
     body.pin = pin;
     return fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})
       .then(function (r) { return r.json().then(function (d) { return {status: r.status, ok: r.ok, data: d}; }); });
   }
-  function send(body) {
-    if (busy) return; busy = true; $('play').disabled = true;
+  function send(body, done) {
+    if (busy) return; busy = true; $('play').disabled = true; updateBar();
+    body.path = target();
     if (body.link) toast('Working…');
     post('/api/play', body).then(function (x) {
-      if (x.status === 403 && x.data.pinRequired) { savePin(''); lastSig = ''; render(); toast(x.data.error, true); return; }
+      if (x.status === 403 && x.data.pinRequired) { savePin(''); lastSig = ''; toast(x.data.error, true); return; }
       if (!x.ok) { toast(x.data.error || 'Something went wrong.', true); return; }
-      state = x.data.state; lastSig = ''; render(); $('link').value = ''; toast(x.data.message);
+      state = x.data.state; if (done) done(); toast(x.data.message);
     }).catch(function () { toast('Can’t reach the server. Is it running?', true); })
-      .then(function () { busy = false; $('play').disabled = false; });
+      .then(function () { busy = false; $('play').disabled = false; if (state) render(); });
   }
-  $('form').onsubmit = function (e) { e.preventDefault(); var v = $('link').value.trim(); if (v) send({path: target(), link: v}); else toast('Paste a YouTube link first.', true); };
+  function playSelected() {
+    if (!sel || busy || isOn(sel)) return;
+    var it = sel;
+    send(JSON.parse(JSON.stringify(it.body)), function () { if (sel && sel.key === it.key) sel = null; });
+  }
+  $('go').onclick = playSelected;
+  $('clear').onclick = clearSel;
+  ['channels', 'recent'].forEach(function (id) { $(id).addEventListener('scroll', function () { fade($(id)); }); });
+  window.addEventListener('resize', function () { fade($('channels')); fade($('recent')); });
+  document.addEventListener('keydown', function (e) {
+    var t = e.target, tag = (t.tagName || '').toLowerCase(), row = t.getAttribute && t.getAttribute('data-key');
+    if (!state || tag === 'input' || tag === 'select' || tag === 'textarea' || $('app').classList.contains('hidden')) return;
+    if (tag === 'button' && !row) return;  // Clear, Play and the link button keep their own Enter
+    if (e.key === 'Escape') { clearSel(); return; }
+    if (e.key === 'Enter' && sel && (!row || row === sel.key)) { e.preventDefault(); playSelected(); return; }
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && items.length) {
+      e.preventDefault();
+      var i = -1;
+      items.forEach(function (it, n) { if (sel && it.key === sel.key) i = n; });
+      i = e.key === 'ArrowDown' ? Math.min(i + 1, items.length - 1) : Math.max(i - 1, 0);
+      sel = items[i]; render();
+      [].forEach.call(document.querySelectorAll('.item'), function (b) {
+        if (b.getAttribute('data-key') === sel.key) { b.focus(); b.scrollIntoView({block: 'nearest'}); }
+      });
+    }
+  });
+  $('form').onsubmit = function (e) {
+    e.preventDefault(); var v = $('link').value.trim();
+    if (v) send({link: v}, function () { $('link').value = ''; }); else toast('Paste a YouTube link first.', true);
+  };
   $('target').onchange = function () { lastSig = ''; render(); };
   $('pinform').onsubmit = function (e) {
     e.preventDefault(); var v = $('pin').value.trim(); if (!v) return;
@@ -1013,6 +1088,414 @@ button.primary{background:var(--accent);color:#09231c}button:disabled{opacity:.5
       if (x.ok) { savePin(v); $('pin').value = ''; lastSig = ''; render(); toast('Unlocked'); }
       else { pin = ''; toast(x.data.error || 'That PIN is not correct.', true); }
     }).catch(function () { pin = ''; toast('Can’t reach the server.', true); });
+  };
+  load();
+  setInterval(function () { if (!busy && document.visibilityState !== 'hidden') load(); }, 5000);
+})();
+</script></body></html>"""
+
+
+# The full control page (/admin): everything the app window can change except the port and network access (which
+# would cut the page off) and things that only concern the app window itself. On other devices it needs the admin PIN.
+ADMIN_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101827"><title>YouTube OBS Full control</title><link rel="icon" href="/icon.png">
+<style>
+:root{--bg:#101827;--card:#1b293b;--card2:#22344a;--line:#2b3c52;--text:#f2f6fc;--muted:#9badc4;--accent:#59d2b0;--live:#ff7a6e;--bad:#ffaaa0}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-tap-highlight-color:transparent}
+main{max-width:860px;margin:0 auto;padding:12px 14px 48px}
+.top{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}.k{color:var(--accent);font-size:12px;font-weight:700;letter-spacing:.12em}.ttl{font-weight:700}
+.who{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted)}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--accent);flex:none;align-self:center}.dot.off{background:var(--bad)}
+.tabs{position:sticky;top:0;z-index:2;background:var(--bg);display:flex;gap:6px;padding:10px 0;overflow-x:auto;scrollbar-width:none}
+.tabs::-webkit-scrollbar{display:none}
+.tabs button{flex:1 1 auto;padding:9px 8px;background:var(--card);color:var(--muted);white-space:nowrap}.tabs button.on{background:var(--accent);color:#09231c}
+.label{display:block;color:var(--muted);font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin:18px 0 6px}
+.card{background:var(--card);border-radius:12px;padding:12px}
+input,select{width:100%;font:inherit;color:var(--text);background:var(--card);border:1px solid var(--line);border-radius:10px;padding:9px 11px}
+.editor input,.editor select{background:var(--bg)}
+button{font:inherit;font-weight:700;border:0;border-radius:10px;padding:9px 14px;background:#29384c;color:var(--text);cursor:pointer}
+button.primary{background:var(--accent);color:#09231c}button.danger{color:var(--bad)}button.small{padding:6px 10px;font-size:13px}
+button:disabled{opacity:.45;cursor:default}
+.row{display:flex;gap:8px;align-items:center}.row>.grow{flex:1;min-width:0}.wrap{flex-wrap:wrap}
+.muted{color:var(--muted);font-size:13px}.one{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.hidden{display:none!important}
+.badge{flex:none;font-size:12px;font-weight:700;border-radius:6px;padding:2px 7px;background:#29384c;color:var(--muted)}
+.badge.live{background:#4a2026;color:var(--live)}.badge.ok{color:var(--accent)}
+.list{background:var(--card);border-radius:12px;border:1px solid var(--line)}
+.li{display:flex;align-items:center;gap:10px;padding:10px 12px;border-bottom:1px solid var(--line);flex-wrap:wrap}.li:last-child{border-bottom:0}
+.li .main{flex:1;min-width:170px}.li .acts{display:flex;gap:6px;flex-wrap:wrap}.li.off .main,.li.off .time{opacity:.5}
+.time{font-weight:700;font-size:18px;min-width:58px}
+.editor{background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:12px;margin:10px 0}
+.f{display:block;margin:10px 0 4px;color:var(--muted);font-size:13px;font-weight:600}
+.check{display:flex;align-items:center;gap:8px;margin:7px 0}.check input{width:18px;height:18px;margin:0;accent-color:var(--accent);flex:none}
+.days{display:flex;gap:6px;flex-wrap:wrap}.days label{display:flex;align-items:center;gap:5px;background:var(--bg);border-radius:8px;padding:5px 9px;font-size:14px}
+.days input{width:16px;height:16px;margin:0;accent-color:var(--accent)}
+.err{color:var(--bad);font-size:14px;margin-top:8px;min-height:1.2em}
+#offline{background:#3a1d22;color:var(--bad);border-radius:10px;padding:8px 12px;margin-top:10px}
+#toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:#0b1220;border:1px solid var(--line);padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .2s;max-width:92%;pointer-events:none;z-index:3}
+#toast.show{opacity:1}#toast.bad{color:var(--bad)}
+.links div{margin:4px 0;overflow-wrap:anywhere}
+@media (pointer:coarse){button{padding:11px 16px}button.small{padding:9px 12px}}
+</style></head><body><main>
+<div class="top"><span class="k">YOUTUBE / OBS</span><span class="ttl">– Full control</span>
+ <span class="who"><span class="dot" id="dot"></span><span id="who"></span></span></div>
+<div id="offline" class="hidden">Can’t reach YouTube OBS Server. Retrying…</div>
+<div id="pinbox" class="card hidden" style="margin-top:14px"><div style="font-weight:700">Enter the admin PIN</div>
+ <p class="muted">The admin PIN is set in the YouTube OBS Server app (Settings → Server → Admin PIN). It is not the remote PIN.</p>
+ <form id="pinform" class="row"><input id="pin" class="grow" autocomplete="off" placeholder="Admin PIN"><button class="primary">OK</button></form></div>
+<div id="blocked" class="card hidden" style="margin-top:14px"></div>
+<div id="app" class="hidden">
+ <nav class="tabs" id="tabs"><button type="button" data-tab="now">Play</button><button type="button" data-tab="routes">Routes</button><button type="button" data-tab="schedule">Schedule</button><button type="button" data-tab="settings">Settings</button></nav>
+
+ <section id="tab-now">
+  <div id="targetwrap"><span class="label" style="margin-top:4px">Route</span><select id="target"></select></div>
+  <span class="label">Now playing</span>
+  <div class="card row"><div class="grow"><div class="one" style="font-weight:700" id="nowtitle"></div><div class="one muted" id="nowmeta"></div></div><span class="badge" id="nowbadge"></span></div>
+  <div class="muted" id="nownext" style="margin-top:6px"></div>
+  <span class="label">Play a YouTube link</span>
+  <form id="linkform" class="row"><input id="link" class="grow" placeholder="Paste YouTube link here" autocomplete="off" autocapitalize="off" spellcheck="false"><button class="primary">Play</button></form>
+  <span class="label">Play a channel live</span>
+  <div class="row"><select id="chanpick" class="grow"></select><button class="primary" type="button" id="chanplay">Play</button></div>
+  <span class="label">Recent</span>
+  <div class="row"><select id="recentpick" class="grow"></select><button class="primary" type="button" id="recentplay">Play</button></div>
+  <div style="margin-top:8px"><button class="small" type="button" id="recentclear">Clear recent list</button></div>
+ </section>
+
+ <section id="tab-routes" class="hidden">
+  <div class="row" style="margin-top:4px"><div class="grow muted">Each route is a web address OBS can show. Switchable routes can be changed from the remote and the schedule.</div><button class="primary" type="button" id="routeadd">Add route</button></div>
+  <div class="editor hidden" id="routeedit">
+   <div style="font-weight:700" id="routeedittitle"></div>
+   <label class="f" for="r_name">Name</label><input id="r_name" placeholder="TV Peace of Mind">
+   <label class="f" for="r_path">Path (the end of the OBS address)</label><input id="r_path" placeholder="/peace" autocapitalize="off" spellcheck="false">
+   <label class="f" for="r_link">YouTube channel, video or playlist</label><input id="r_link" placeholder="Paste YouTube link, @handle or ID" autocapitalize="off" spellcheck="false">
+   <label class="check"><input type="checkbox" id="r_switch"> Switchable (change it from the remote, the app and the schedule)</label>
+   <div class="err" id="r_err"></div>
+   <div class="row"><button class="primary" type="button" id="r_save">Save</button><button type="button" id="r_cancel">Cancel</button></div>
+  </div>
+  <div class="list" id="routelist" style="margin-top:10px"></div>
+ </section>
+
+ <section id="tab-schedule" class="hidden">
+  <label class="check" style="margin-top:4px"><input type="checkbox" id="s_on"> Use the schedule</label>
+  <label class="check"><input type="checkbox" id="s_catch"> When the app starts, switch to what is scheduled for now</label>
+  <div class="row" style="margin-top:8px"><div class="grow muted" id="s_next"></div><button class="primary" type="button" id="entryadd">Add item</button></div>
+  <div class="editor hidden" id="entryedit">
+   <div style="font-weight:700" id="entryedittitle"></div>
+   <label class="f" for="e_time">Time (24-hour clock)</label><input type="time" id="e_time" style="max-width:170px">
+   <label class="f">Days</label><div class="days" id="e_days"></div>
+   <div class="row wrap" style="margin-top:6px"><button class="small" type="button" data-days="0123456">Every day</button><button class="small" type="button" data-days="01234">Mon–Fri</button><button class="small" type="button" data-days="56">Sat–Sun</button></div>
+   <label class="f" for="e_route">Route to switch</label><select id="e_route"></select>
+   <label class="f">Play</label>
+   <label class="check"><input type="radio" name="e_mode" id="e_modech"> A channel live</label>
+   <select id="e_chan"></select>
+   <label class="check" style="margin-top:10px"><input type="radio" name="e_mode" id="e_modelink"> A YouTube link</label>
+   <input id="e_link" placeholder="Paste YouTube link here" autocapitalize="off" spellcheck="false">
+   <label class="check" style="margin-top:10px"><input type="checkbox" id="e_on"> On</label>
+   <div class="err" id="e_err"></div>
+   <div class="row"><button class="primary" type="button" id="e_save">Save</button><button type="button" id="e_cancel">Cancel</button></div>
+  </div>
+  <div class="list" id="entrylist" style="margin-top:10px"></div>
+  <div id="historywrap"><span class="label">Recent schedule changes</span><div class="muted" id="history"></div></div>
+ </section>
+
+ <section id="tab-settings" class="hidden">
+  <span class="label" style="margin-top:4px">Player</span>
+  <div class="card"><div id="playeropts"></div>
+   <label class="f" for="quality">Video quality</label><select id="quality"></select>
+   <div class="muted" style="margin-top:6px">OBS reloads its sources a few seconds after the quality changes.</div></div>
+  <span class="label">Remote PIN</span>
+  <div class="card"><div class="row"><input id="remotepin" class="grow" autocomplete="off" placeholder="No PIN"><button type="button" id="remotepinnew">New</button><button class="primary" type="button" id="remotepinsave">Save</button></div>
+   <div class="muted" style="margin-top:6px">4–12 letters or numbers, asked by the remote on phones and other devices. Empty = no PIN.</div></div>
+  <span class="label">Admin PIN (this page)</span>
+  <div class="card"><div class="row"><input id="adminpin" class="grow" autocomplete="off"><button class="primary" type="button" id="adminpinsave">Save</button></div>
+   <div class="muted" id="adminpinnote" style="margin-top:6px"></div>
+   <div style="margin-top:8px"><button class="small danger" type="button" id="adminpinclear">Remove admin PIN</button></div></div>
+  <span class="label">Updates</span>
+  <div class="card"><label class="check"><input type="checkbox" id="u_check"> Check for a new version once a day</label>
+   <label class="check"><input type="checkbox" id="u_auto"> Install new versions automatically at 03:00</label></div>
+  <span class="label">Server</span>
+  <div class="card"><div id="serverinfo"></div><div class="links muted" id="links"></div>
+   <div class="muted" style="margin-top:6px">The port and network access are changed in the app on the computer that runs it.</div></div>
+ </section>
+</div><div id="toast"></div></main>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var KEY = 'ytobs_admin_pin', pin = '', state = null, busy = false, tab = 'now', sigs = {};
+  var editingRoute = null, editingEntry = null;  // what the open editor changes ('' = new); null = closed
+  var DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  var PLAYER = [['autoplay', 'Play automatically'], ['muted', 'Start muted'], ['controls', 'Show player controls'],
+                ['loop', 'Loop videos and playlists'], ['captions', 'Show captions when available'],
+                ['auto_update', 'Update OBS automatically when a route changes']];
+  try { pin = localStorage.getItem(KEY) || ''; tab = localStorage.getItem('ytobs_admin_tab') || 'now'; } catch (e) {}
+  function savePin(v) { pin = v; try { v ? localStorage.setItem(KEY, v) : localStorage.removeItem(KEY); } catch (e) {} }
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function button(text, cls, fn, disabled) { var b = el('button', cls, text); b.type = 'button'; b.onclick = fn; b.disabled = !!disabled; return b; }
+  function toast(msg, bad) {
+    var t = $('toast'); t.textContent = msg; t.className = 'show' + (bad ? ' bad' : '');
+    clearTimeout(toast.timer); toast.timer = setTimeout(function () { t.className = bad ? 'bad' : ''; }, 4000);
+  }
+  function changed(name, value) { var s = JSON.stringify(value); if (sigs[name] === s) return false; sigs[name] = s; return true; }
+  function fillSelect(sel, options, keep) {  // options: [[value, label]]; keeps the chosen value when it still exists
+    var want = keep != null ? keep : sel.value, sig = JSON.stringify(options);
+    if (sel.getAttribute('data-sig') !== sig) {
+      sel.innerHTML = '';
+      options.forEach(function (o) { var e = el('option', '', o[1]); e.value = o[0]; sel.appendChild(e); });
+      sel.setAttribute('data-sig', sig);
+    }
+    if (options.some(function (o) { return o[0] === want; })) sel.value = want;
+  }
+  function api(path, body) {
+    var opts = {cache: 'no-store', headers: {'X-YTOBS': '1', 'X-Admin-Pin': pin}};
+    if (body) { opts.method = 'POST'; opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+    return fetch(path, opts).then(function (r) { return r.json().then(function (d) { return {status: r.status, ok: r.ok, data: d}; }); });
+  }
+  function setOnline(ok) { $('offline').classList.toggle('hidden', ok); $('dot').classList.toggle('off', !ok); }
+  function gate(x) {  // a refusal (PIN needed, or not allowed from here): show why; true when handled
+    if (x.status !== 403 || !('adminPinRequired' in x.data)) return false;
+    state = null; sigs = {}; $('app').classList.add('hidden');
+    if (x.data.adminPinRequired) {
+      $('blocked').classList.add('hidden'); $('pinbox').classList.remove('hidden');
+      if (pin) { savePin(''); toast(x.data.error, true); }
+    } else {
+      $('pinbox').classList.add('hidden'); $('blocked').textContent = x.data.error; $('blocked').classList.remove('hidden');
+    }
+    return true;
+  }
+  function load() {
+    api('/api/admin/state').then(function (x) {
+      setOnline(true);
+      if (gate(x)) return;
+      if (!x.ok) { toast(x.data.error || 'Something went wrong.', true); return; }
+      state = x.data; render();
+    }).catch(function () { setOnline(false); });
+  }
+  function act(action, body, done) {
+    if (busy) { toast('One moment…'); return; }
+    busy = true;
+    api('/api/admin/' + action, body || {}).then(function (x) {
+      if (gate(x)) return;
+      if (!x.ok) { var problem = x.data.error || 'Something went wrong.'; if (done) done(problem); else toast(problem, true); return; }
+      if (x.data.state) state = x.data.state;
+      if (done) done(null);
+      toast(x.data.message || 'Saved'); render();
+    }).catch(function () { toast('Can’t reach the server. Is it running?', true); })
+      .then(function () { busy = false; });
+  }
+  function switchable() { return state.routes.filter(function (r) { return r.switchable; }); }
+  function channels() { return state.routes.filter(function (r) { return r.type === 'channel' && !r.switchable; }); }
+  function defaultRoute() { var sw = switchable(); return sw.some(function (r) { return r.path === '/youtubelink'; }) ? '/youtubelink' : (sw[0] || {}).path; }
+  function obsUrl(path) { return location.protocol + '//' + location.host + path; }
+  function copy(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(function () { toast('Copied: ' + text); }, function () { window.prompt('Copy this address:', text); });
+    } else window.prompt('Copy this address:', text);
+  }
+
+  function render() {
+    if (!state) return;
+    $('pinbox').classList.add('hidden'); $('blocked').classList.add('hidden'); $('app').classList.remove('hidden');
+    $('who').textContent = (state.local ? 'This computer' : 'Admin') + ' · v' + state.version;
+    renderTabs(); renderNow(); renderRoutes(); renderSchedule(); renderSettings();
+  }
+  function renderTabs() {
+    [].forEach.call($('tabs').children, function (b) { b.classList.toggle('on', b.getAttribute('data-tab') === tab); });
+    ['now', 'routes', 'schedule', 'settings'].forEach(function (t) { $('tab-' + t).classList.toggle('hidden', t !== tab); });
+  }
+  function target() { return $('target').value; }
+  function renderNow() {
+    var sw = switchable();
+    fillSelect($('target'), sw.map(function (r) { return [r.path, r.name + '  (' + r.path + ')']; }), target() || defaultRoute());
+    $('targetwrap').classList.toggle('hidden', sw.length < 2);
+    var r = sw.filter(function (x) { return x.path === target(); })[0];
+    ['link', 'chanplay', 'recentplay'].forEach(function (id) { $(id).disabled = !r; });
+    if (!r) { $('nowtitle').textContent = 'No switchable route yet'; $('nowmeta').textContent = 'In Routes, edit a route and tick Switchable.'; $('nowbadge').textContent = ''; }
+    else {
+      $('nowtitle').textContent = r.title || r.source; $('nowmeta').textContent = r.typeLabel + ' · ' + r.path;
+      $('nowbadge').textContent = r.type === 'channel' ? 'Live' : r.typeLabel;
+      $('nowbadge').className = 'badge' + (r.type === 'channel' ? ' live' : '');
+    }
+    $('nownext').textContent = state.scheduleEnabled && state.next ? 'Next scheduled change: ' + state.next : '';
+    fillSelect($('chanpick'), channels().map(function (c) {
+      return [c.path, c.name + (r && r.type === 'channel' && r.source === c.source ? '  · on air' : '')];
+    }));
+    fillSelect($('recentpick'), state.recent.map(function (i) { return [i.source, (i.title || i.source) + '  · ' + i.typeLabel]; }));
+    $('recentclear').disabled = !state.recent.length;
+  }
+  function renderRoutes() {
+    if (!changed('routes', state.routes)) return;
+    var list = $('routelist'); list.innerHTML = '';
+    state.routes.forEach(function (r, i) {
+      var li = el('div', 'li'), main = el('div', 'main'), name = el('div', 'one', r.name);
+      name.style.fontWeight = '700'; main.appendChild(name);
+      main.appendChild(el('div', 'muted one', r.path + ' · ' + r.typeLabel + (r.title && r.title !== r.name ? ' · ' + r.title : '')));
+      li.appendChild(main);
+      if (r.switchable) li.appendChild(el('span', 'badge ok', 'Switchable'));
+      var acts = el('div', 'acts');
+      acts.appendChild(button('↑', 'small', function () { act('route-move', {path: r.path, step: -1}); }, i === 0));
+      acts.appendChild(button('↓', 'small', function () { act('route-move', {path: r.path, step: 1}); }, i === state.routes.length - 1));
+      acts.appendChild(button('Copy OBS URL', 'small', function () { copy(obsUrl(r.path)); }));
+      acts.appendChild(button('Edit', 'small', function () { openRoute(r); }));
+      acts.appendChild(button('Delete', 'small danger', function () {
+        if (confirm('Delete the route ' + r.path + '? OBS sources that use it will stop working.')) act('route-delete', {path: r.path});
+      }));
+      li.appendChild(acts); list.appendChild(li);
+    });
+    if (!state.routes.length) list.appendChild(el('div', 'li muted', 'No routes yet. Press Add route.'));
+  }
+  function openRoute(r) {
+    editingRoute = r ? r.path : '';
+    $('routeedittitle').textContent = r ? 'Edit ' + r.path : 'Add a route';
+    $('r_name').value = r ? r.name : ''; $('r_path').value = r ? r.path : ''; $('r_link').value = r ? r.source : '';
+    $('r_switch').checked = !!(r && r.switchable); $('r_err').textContent = '';
+    $('routeedit').classList.remove('hidden'); $('r_name').focus();
+  }
+  function closeRoute() { editingRoute = null; $('routeedit').classList.add('hidden'); }
+  function renderSchedule() {
+    $('s_on').checked = state.scheduleEnabled; $('s_catch').checked = state.scheduleCatchUp;
+    $('s_next').textContent = !state.scheduleEnabled ? 'The schedule is off.' : state.next ? 'Next: ' + state.next : 'Nothing scheduled yet.';
+    $('entryadd').disabled = !switchable().length;
+    if (changed('schedule', [state.schedule, state.routes])) {
+      var list = $('entrylist'); list.innerHTML = '';
+      state.schedule.forEach(function (e) {
+        var li = el('div', 'li' + (e.enabled ? '' : ' off')), main = el('div', 'main'), what = el('div', 'one', e.title || e.source);
+        li.appendChild(el('div', 'time', e.time));
+        what.style.fontWeight = '700'; main.appendChild(what);
+        main.appendChild(el('div', 'muted one', e.daysLabel + ' · ' + e.typeLabel + ' on ' + e.path));
+        li.appendChild(main);
+        var acts = el('div', 'acts');
+        acts.appendChild(button(e.enabled ? 'On' : 'Off', 'small' + (e.enabled ? ' primary' : ''), function () { act('schedule-enable', {id: e.id, enabled: !e.enabled}); }));
+        acts.appendChild(button('Play now', 'small', function () {
+          if (confirm('Play ' + (e.title || e.source) + ' on ' + e.path + ' now?')) act('schedule-play', {id: e.id});
+        }));
+        acts.appendChild(button('Edit', 'small', function () { openEntry(e); }));
+        acts.appendChild(button('Delete', 'small danger', function () { if (confirm('Delete the ' + e.time + ' schedule item?')) act('schedule-delete', {id: e.id}); }));
+        li.appendChild(acts); list.appendChild(li);
+      });
+      if (!state.schedule.length) list.appendChild(el('div', 'li muted', 'No schedule items yet. Press Add item.'));
+    }
+    if (changed('history', state.history)) {
+      $('history').innerHTML = '';
+      state.history.forEach(function (h) { $('history').appendChild(el('div', '', h)); });
+      $('historywrap').classList.toggle('hidden', !state.history.length);
+    }
+  }
+  function dayBoxes() { return [].slice.call($('e_days').querySelectorAll('input')); }
+  function openEntry(e) {
+    var chans = channels(), match = e && e.type === 'channel' ? chans.filter(function (c) { return c.source === e.source; })[0] : null;
+    editingEntry = e ? e.id : '';
+    $('entryedittitle').textContent = e ? 'Edit the ' + e.time + ' item' : 'Add a schedule item';
+    $('e_time').value = e ? e.time : '06:30';
+    dayBoxes().forEach(function (c, i) { c.checked = e ? e.days.indexOf(i) >= 0 : true; });
+    fillSelect($('e_route'), switchable().map(function (r) { return [r.path, r.name + '  (' + r.path + ')']; }), e ? e.path : defaultRoute());
+    fillSelect($('e_chan'), chans.map(function (c) { return [c.path, c.name]; }), match ? match.path : null);
+    var useChannel = e ? !!match : chans.length > 0;
+    $('e_modech').checked = useChannel; $('e_modelink').checked = !useChannel;
+    $('e_link').value = e && !match ? e.source : '';
+    $('e_on').checked = e ? e.enabled : true; $('e_err').textContent = '';
+    $('entryedit').classList.remove('hidden');
+  }
+  function closeEntry() { editingEntry = null; $('entryedit').classList.add('hidden'); }
+  function renderSettings() {
+    var box = $('playeropts');
+    if (!box.children.length) {
+      PLAYER.forEach(function (p) {
+        var label = el('label', 'check'), c = el('input');
+        c.type = 'checkbox'; c.id = 'p_' + p[0];
+        c.onchange = function () { var player = {}; player[p[0]] = c.checked; act('settings', {player: player}); };
+        label.appendChild(c); label.appendChild(document.createTextNode(' ' + p[1])); box.appendChild(label);
+      });
+    }
+    PLAYER.forEach(function (p) { $('p_' + p[0]).checked = !!state.player[p[0]]; });
+    fillSelect($('quality'), state.qualities, state.player.quality);
+    if (document.activeElement !== $('remotepin') && !$('remotepin').getAttribute('data-dirty')) $('remotepin').value = state.remotePin;
+    $('adminpin').placeholder = state.adminPinSet ? 'Set – type a new one to change it' : 'Not set';
+    $('adminpinclear').classList.toggle('hidden', !state.adminPinSet);
+    $('adminpinnote').textContent = 'Needed to open this page on phones and other computers. Use a different PIN from the remote PIN.' +
+      (state.adminPinSet ? '' : ' Not set now, so only the computer running the app can use this page.');
+    $('u_check').checked = state.updateCheck; $('u_auto').checked = state.updateAutoInstall;
+    $('serverinfo').textContent = 'Version ' + state.version + ' · port ' + state.port + ' · network access ' + (state.allowNetwork ? 'on' : 'off (only this computer)');
+    if (changed('links', [state.lan, state.port, state.adminPinSet])) {
+      var links = $('links'); links.innerHTML = '';
+      state.lan.forEach(function (ip) {
+        var base = 'http://' + ip + ':' + state.port;
+        links.appendChild(el('div', '', 'Remote: ' + base + '/control'));
+        links.appendChild(el('div', '', 'Full control: ' + base + '/admin' + (state.adminPinSet ? '' : ' (needs an admin PIN)')));
+      });
+    }
+  }
+
+  $('tabs').onclick = function (e) {
+    var t = e.target.getAttribute && e.target.getAttribute('data-tab'); if (!t) return;
+    tab = t; try { localStorage.setItem('ytobs_admin_tab', t); } catch (x) {} renderTabs();
+  };
+  $('target').onchange = function () { renderNow(); };
+  $('linkform').onsubmit = function (e) {
+    e.preventDefault(); var v = $('link').value.trim();
+    if (!v) { toast('Paste a YouTube link first.', true); return; }
+    toast('Working…');
+    act('play', {path: target(), link: v}, function (problem) { if (problem) toast(problem, true); else $('link').value = ''; });
+  };
+  $('chanplay').onclick = function () { if ($('chanpick').value) act('play', {path: target(), channel: $('chanpick').value}); };
+  $('recentplay').onclick = function () { if ($('recentpick').value) act('play', {path: target(), link: $('recentpick').value}); };
+  $('recentclear').onclick = function () { if (confirm('Clear the recent list?')) act('recent-clear'); };
+  $('routeadd').onclick = function () { openRoute(null); };
+  $('r_cancel').onclick = closeRoute;
+  $('r_save').onclick = function () {
+    var body = {original: editingRoute, name: $('r_name').value, path: $('r_path').value, link: $('r_link').value.trim(),
+                switchable: $('r_switch').checked};
+    if (!body.link) { $('r_err').textContent = 'Paste a YouTube link, @handle or ID.'; return; }
+    $('r_err').textContent = 'Saving…';
+    act('route-save', body, function (problem) { if (problem) $('r_err').textContent = problem; else closeRoute(); });
+  };
+  DAYS.forEach(function (d, i) {
+    var label = el('label'), c = el('input'); c.type = 'checkbox'; c.value = i;
+    label.appendChild(c); label.appendChild(document.createTextNode(d)); $('e_days').appendChild(label);
+  });
+  [].forEach.call(document.querySelectorAll('[data-days]'), function (b) {
+    b.onclick = function () { var s = b.getAttribute('data-days'); dayBoxes().forEach(function (c, i) { c.checked = s.indexOf(String(i)) >= 0; }); };
+  });
+  $('e_chan').onchange = function () { $('e_modech').checked = true; };
+  $('e_link').oninput = function () { $('e_modelink').checked = true; };
+  $('entryadd').onclick = function () { openEntry(null); };
+  $('e_cancel').onclick = closeEntry;
+  $('e_save').onclick = function () {
+    var body = {id: editingEntry, time: $('e_time').value, path: $('e_route').value, enabled: $('e_on').checked,
+                days: dayBoxes().filter(function (c) { return c.checked; }).map(function (c) { return +c.value; })};
+    if ($('e_modech').checked) body.channel = $('e_chan').value; else body.link = $('e_link').value.trim();
+    $('e_err').textContent = 'Saving…';
+    act('schedule-save', body, function (problem) { if (problem) $('e_err').textContent = problem; else closeEntry(); });
+  };
+  $('s_on').onchange = function () { act('settings', {scheduleEnabled: $('s_on').checked}); };
+  $('s_catch').onchange = function () { act('settings', {scheduleCatchUp: $('s_catch').checked}); };
+  $('quality').onchange = function () { act('settings', {player: {quality: $('quality').value}}); };
+  $('remotepin').oninput = function () { $('remotepin').setAttribute('data-dirty', '1'); };
+  $('remotepinnew').onclick = function () { $('remotepin').value = ('000' + Math.floor(Math.random() * 10000)).slice(-4); $('remotepin').setAttribute('data-dirty', '1'); };
+  $('remotepinsave').onclick = function () {
+    act('settings', {remotePin: $('remotepin').value.trim()}, function (problem) {
+      if (problem) toast(problem, true); else $('remotepin').removeAttribute('data-dirty');
+    });
+  };
+  $('adminpinsave').onclick = function () {
+    var v = $('adminpin').value.trim();
+    if (!v) { toast('Type the new admin PIN first.', true); return; }
+    act('settings', {adminPin: v}, function (problem) {
+      if (problem) { toast(problem, true); return; }
+      if (!state.local) savePin(v);  // this device keeps access with the new PIN
+      $('adminpin').value = '';
+    });
+  };
+  $('adminpinclear').onclick = function () {
+    var text = state.local ? 'Remove the admin PIN? Then only this computer can use this page.'
+                           : 'Remove the admin PIN? This device will lose access to this page.';
+    if (confirm(text)) act('settings', {adminPin: ''});
+  };
+  $('u_check').onchange = function () { act('settings', {updateCheck: $('u_check').checked}); };
+  $('u_auto').onchange = function () { act('settings', {updateAutoInstall: $('u_auto').checked}); };
+  $('pinform').onsubmit = function (e) {
+    e.preventDefault(); var v = $('pin').value.trim(); if (!v) return;
+    savePin(v); $('pin').value = ''; load();
   };
   load();
   setInterval(function () { if (!busy && document.visibilityState !== 'hidden') load(); }, 5000);
@@ -1130,6 +1613,10 @@ class RequestHandler(BaseHTTPRequestHandler):
         problem = self.check_pin(params.get("pin"))
         if problem:
             return 403, {"error": problem, "pinRequired": True}
+        return self.do_play(params)
+
+    def do_play(self, params: dict) -> tuple[int, dict]:
+        """Play a channel route or a pasted link on a switchable route (the PIN is already checked)."""
         target = self.store.find_route(params.get("path") or params.get("route") or "/youtubelink")
         if not target:
             return 404, {"error": "That route doesn't exist."}
@@ -1149,6 +1636,163 @@ class RequestHandler(BaseHTTPRequestHandler):
         shown = route.get("title") or route["source"]
         return 200, {"ok": True, "message": f"Now playing on {route['path']}: {shown}", "route": route}
 
+    # full control page (/admin) -------------------------------------------------------------
+    def admin_problem(self) -> tuple[str, bool] | None:
+        """Why this request may not use the full control page: (message, whether an admin PIN would help). None = ok.
+
+        On this computer no PIN is needed. Other devices need the admin PIN (a different one from the remote PIN);
+        without one set, only this computer can use the page. Every request must carry the page's own header, and
+        an Origin or a Host that isn't this server is refused, so other websites open in a browser can't use it.
+        """
+        if self.headers.get("X-YTOBS") != "1":
+            return "This request didn't come from the full control page.", False
+        host = (self.headers.get("Host") or "").lower()
+        origin = self.headers.get("Origin")
+        if origin and urllib.parse.urlsplit(origin).netloc.lower() != host:
+            return "Requests from other websites aren't allowed.", False
+        if is_loopback(self.client):
+            if host.rsplit(":", 1)[0] in ("127.0.0.1", "localhost"):
+                return None
+            return f"On this computer, open http://127.0.0.1:{self.server.server_port}/admin.", False
+        expected = self.store.get("admin_pin")
+        if not expected:
+            return ("The full control page works only on the computer running YouTube OBS Server until an admin PIN "
+                    "is set there (Settings → Server → Admin PIN)."), False
+        problem = self.server.admin_guard.check(self.client, self.headers.get("X-Admin-Pin", ""), expected)  # type: ignore[attr-defined]
+        return (problem, True) if problem else None
+
+    def admin_state(self) -> dict:
+        data = self.store.snapshot()
+        scheduler = getattr(self.server, "scheduler", None)
+        state = self.public_state()
+        state.update({
+            "local": is_loopback(self.client),
+            "port": data["port"], "allowNetwork": data["allow_network"],
+            "lan": lan_addresses() if data["allow_network"] else [],
+            "remotePin": data["pin"], "adminPinSet": bool(data["admin_pin"]),
+            "player": data["player"], "qualities": [[key, value[0]] for key, value in VIDEO_QUALITIES.items()],
+            "schedule": [{**e, "daysLabel": days_label(e["days"]), "typeLabel": TYPE_LABELS[e["type"]]}
+                         for e in data["schedule"]],
+            "scheduleEnabled": data["schedule_enabled"], "scheduleCatchUp": data["schedule_catch_up"],
+            "history": list(scheduler.history[:8]) if scheduler else [],
+            "updateCheck": data["update_check"], "updateAutoInstall": data["update_auto_install"],
+        })
+        return state
+
+    def admin_reply(self, work: Callable[[], tuple[int, dict]], with_state: bool = False) -> None:
+        refused = self.admin_problem()
+        if refused:
+            return self.send_json({"error": refused[0], "adminPinRequired": refused[1]}, 403)
+        status, result = work()
+        if with_state and status == 200:
+            result["state"] = self.admin_state()
+        self.send_json(result, status)
+
+    def admin_action(self, action: str, body: dict) -> tuple[int, dict]:
+        """One change from the full control page. Uses the same checks as the app window."""
+        store = self.store
+        try:
+            if action == "play":
+                return self.do_play(body)
+            if action == "recent-clear":
+                store.clear_recent()
+                return 200, {"message": "Recent list cleared."}
+            if action == "route-save":
+                kind, source, found = resolve_input(str(body.get("link", "")))
+                path = "/" + str(body.get("path", "")).strip().strip("/")
+                route = {"path": path, "name": str(body.get("name", "")).strip() or found, "type": kind,
+                         "source": source, "switchable": bool(body.get("switchable")),
+                         "title": found if kind == "channel" else ""}
+                store.save_route(str(body.get("original") or "") or None, route)
+                if kind in ("video", "playlist"):
+                    threading.Thread(target=lambda: store.set_title(kind, source, fetch_title(kind, source)),
+                                     daemon=True).start()
+                return 200, {"message": f"Route {path} saved."}
+            if action == "route-delete":
+                path = str(body.get("path", ""))
+                if not store.find_route(path):
+                    return 404, {"error": "That route doesn't exist."}
+                store.delete_route(path)
+                return 200, {"message": f"Route {path} deleted."}
+            if action == "route-move":
+                store.move_route(str(body.get("path", "")), -1 if int(body.get("step", 0)) < 0 else 1)
+                return 200, {"message": "Route moved."}
+            if action == "schedule-save":
+                return self.admin_save_entry(body)
+            entry = next((e for e in store.get("schedule") if e["id"] == str(body.get("id", ""))), None)
+            if action in ("schedule-delete", "schedule-enable", "schedule-play") and not entry:
+                return 404, {"error": "That schedule item doesn't exist any more."}
+            if action == "schedule-delete":
+                store.delete_entry(entry["id"])
+                return 200, {"message": f"Schedule item {entry['time']} deleted."}
+            if action == "schedule-enable":
+                store.set_entry_enabled(entry["id"], bool(body.get("enabled")))
+                return 200, {"message": f"Schedule item {entry['time']} turned {'on' if body.get('enabled') else 'off'}."}
+            if action == "schedule-play":
+                scheduler = getattr(self.server, "scheduler", None)
+                if not scheduler:
+                    return 503, {"error": "The schedule isn't running."}
+                return 200, {"message": scheduler.fire(entry)}
+            if action == "settings":
+                return self.admin_settings(body)
+        except SourceError as exc:
+            return 400, {"error": str(exc)}
+        except (TypeError, ValueError):
+            return 400, {"error": "The request couldn't be read."}
+        return 404, {"error": "Not found."}
+
+    def admin_save_entry(self, body: dict) -> tuple[int, dict]:
+        store = self.store
+        route = store.find_route(str(body.get("path", "")))
+        if not route or not route["switchable"]:
+            return 400, {"error": "Choose the route to switch (only switchable routes)."}
+        old = next((e for e in store.get("schedule") if e["id"] == str(body.get("id", ""))), None)
+        if body.get("channel"):
+            channel = store.find_route(str(body["channel"]))
+            if not channel or channel["type"] != "channel":
+                return 400, {"error": "Choose a channel, or paste a YouTube link."}
+            kind, source, title = "channel", channel["source"], channel["name"]
+        else:
+            kind, source, title = resolve_input(str(body.get("link", "")))
+            if old and (old["type"], old["source"]) == (kind, source) and not title:
+                title = old.get("title", "")
+        entry = store.save_entry({"id": old["id"] if old else "", "time": body.get("time"), "days": body.get("days"),
+                                  "path": route["path"], "type": kind, "source": source, "title": title,
+                                  "enabled": bool(body.get("enabled", True))})
+        if kind in ("video", "playlist") and not title:
+            threading.Thread(target=lambda: store.set_title(kind, source, fetch_title(kind, source)), daemon=True).start()
+        return 200, {"message": f"Schedule item saved: {entry['time']}, {days_label(entry['days'])}."}
+
+    def admin_settings(self, body: dict) -> tuple[int, dict]:
+        data = self.store.snapshot()
+        values: dict = {}
+        for key, field in (("schedule_enabled", "scheduleEnabled"), ("schedule_catch_up", "scheduleCatchUp"),
+                           ("update_check", "updateCheck"), ("update_auto_install", "updateAutoInstall")):
+            if isinstance(body.get(field), bool):
+                values[key] = body[field]
+        pins = {"pin": data["pin"], "admin_pin": data["admin_pin"]}
+        for key, field in (("pin", "remotePin"), ("admin_pin", "adminPin")):
+            if field in body:
+                pin = str(body[field] or "").strip()
+                if pin and not PIN_RE.fullmatch(pin):
+                    return 400, {"error": "A PIN uses 4 to 12 letters or numbers (or leave it empty)."}
+                values[key] = pins[key] = pin
+        if pins["admin_pin"] and pins["admin_pin"].lower() == pins["pin"].lower():
+            return 400, {"error": "Use a different admin PIN from the remote PIN."}
+        player: dict = {}
+        raw = body.get("player")
+        for key, default in DEFAULT_PLAYER.items() if isinstance(raw, dict) else ():
+            value = raw.get(key)
+            if isinstance(default, bool) and isinstance(value, bool):
+                player[key] = value
+            elif key == "quality" and value in VIDEO_QUALITIES:
+                player[key] = value
+        if values:
+            self.store.update(reason="web-settings", **values)
+        if player:
+            self.store.update_player(reason="web-settings", **player)
+        return 200, {"message": "Settings saved."}
+
     # requests -----------------------------------------------------------------------------
     def do_HEAD(self) -> None:
         if urllib.parse.urlsplit(self.path).path.rstrip("/").lower() in ("/set", "/api/set"):
@@ -1164,6 +1808,10 @@ class RequestHandler(BaseHTTPRequestHandler):
             return self.send_html(directory_page(self.store.get("routes"), self.server.server_port))
         if low == "/control":
             return self.send_html(CONTROL_PAGE)
+        if low == "/admin":
+            return self.send_html(ADMIN_PAGE)
+        if low == "/api/admin/state":
+            return self.admin_reply(lambda: (200, self.admin_state()))
         if low == "/api/state":
             return self.send_json(self.public_state())
         if low == "/api/route":
@@ -1205,6 +1853,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             if status == 200:
                 result["state"] = self.public_state()
             return self.send_json(result, status)
+        if path.startswith("/api/admin/"):
+            action = path[len("/api/admin/"):]
+            return self.admin_reply(lambda: self.admin_action(action, body), with_state=True)
         return self.send_json({"error": "Not found."}, 404)
 
 
@@ -1215,6 +1866,7 @@ class ServerController:
         self.store = store
         self.scheduler = scheduler
         self.guard = PinGuard()
+        self.admin_guard = PinGuard()  # the admin PIN has its own wrong-try count
         self.httpd: ExclusiveHTTPServer | None = None
         self.lock = threading.Lock()
         self.host = "127.0.0.1"
@@ -1233,6 +1885,7 @@ class ServerController:
             httpd = ExclusiveHTTPServer((host, settings["port"]), RequestHandler)
             httpd.store = self.store  # type: ignore[attr-defined]
             httpd.guard = self.guard  # type: ignore[attr-defined]
+            httpd.admin_guard = self.admin_guard  # type: ignore[attr-defined]
             httpd.scheduler = self.scheduler  # type: ignore[attr-defined]
             self.httpd, self.host, self.port = httpd, host, settings["port"]
             threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.25}, name="youtube-obs-http", daemon=True).start()
@@ -2831,6 +3484,9 @@ class App:
         self.section(tab, "PHONE REMOTE AND OTHER DEVICES")
         self.remote_frame = ttk.Frame(tab)
         self.remote_frame.pack(fill="x")
+        self.section(tab, "FULL CONTROL PAGE (ROUTES, SCHEDULE, SETTINGS)")
+        self.admin_frame = ttk.Frame(tab)
+        self.admin_frame.pack(fill="x")
         self.section(tab, "STREAM DECK OR CONTROL LINK")
         self.control_frame = ttk.Frame(tab)
         self.control_frame.pack(fill="x")
@@ -2864,6 +3520,14 @@ class App:
         ttk.Button(row, text="New PIN", command=lambda: self.pin_var.set(new_pin())).pack(side="left")
         ttk.Label(left, text="4–12 letters or numbers, asked on phones and other devices. Leave empty for no PIN.",
                   style="Muted.TLabel", wraplength=px(360), justify="left").pack(anchor="w", pady=(4, 0))
+        row = ttk.Frame(left)
+        row.pack(fill="x", pady=(8, 0))
+        ttk.Label(row, text="Admin PIN").pack(side="left")
+        self.admin_pin_var = tk.StringVar()
+        ttk.Entry(row, textvariable=self.admin_pin_var, width=12).pack(side="left", padx=(10, 8))
+        ttk.Button(row, text="New PIN", command=lambda: self.admin_pin_var.set(new_pin())).pack(side="left")
+        ttk.Label(left, text="For the full control page on other devices. Empty: only on this computer.",
+                  style="Muted.TLabel", wraplength=px(360), justify="left").pack(anchor="w", pady=(4, 0))
         ttk.Button(left, text="Apply server settings", style="Accent.TButton", command=self.apply_server_settings).pack(anchor="w", pady=(10, 0))
 
         self.section(left, "TEXT SIZE")
@@ -2879,26 +3543,6 @@ class App:
         key = "⌘" if sys.platform == "darwin" else "Ctrl"
         ttk.Label(left, text=f"Shortcuts: {key} + bigger, {key} − smaller, {key} 0 back to {DEFAULT_TEXT_SIZE}%.",
                   style="Muted.TLabel", wraplength=px(360), justify="left").pack(anchor="w", pady=(4, 0))
-
-        self.section(left, "UPDATES")
-        self.option_vars["update_check"] = tk.BooleanVar()
-        ttk.Checkbutton(left, text="Check for a new version once a day", variable=self.option_vars["update_check"],
-                        command=lambda: self.store.update(update_check=self.option_vars["update_check"].get())
-                        ).pack(anchor="w")
-        self.option_vars["update_auto_install"] = tk.BooleanVar()
-        ttk.Checkbutton(left, text="Install new versions automatically at 03:00",
-                        variable=self.option_vars["update_auto_install"],
-                        command=lambda: self.store.update(update_auto_install=self.option_vars["update_auto_install"].get())
-                        ).pack(anchor="w")
-        row = ttk.Frame(left)
-        row.pack(fill="x", pady=(6, 0))
-        ttk.Button(row, text="Check now", command=lambda: self.check_updates(manual=True)).pack(side="left")
-        self.update_btn = ttk.Button(row, text="Install update", style="Accent.TButton", command=self.install_update,
-                                     state="disabled")
-        self.update_btn.pack(side="left", padx=(8, 0))
-        self.update_status = ttk.Label(left, text=f"Version {APP_VERSION}. Updates come from github.com/{UPDATE_REPO}.",
-                                       style="Muted.TLabel", wraplength=px(360), justify="left")
-        self.update_status.pack(anchor="w", pady=(4, 0))
 
         self.section(left, "DATA")
         ttk.Label(left, text=f"Settings and routes are saved in\n{self.store.path.parent}", style="Muted.TLabel",
@@ -2925,8 +3569,7 @@ class App:
                                         values=[VIDEO_QUALITIES[k][0] for k in self.quality_keys])
         self.quality_box.pack(side="left", padx=(10, 0))
         self.quality_box.bind("<<ComboboxSelected>>", lambda _e: self.set_quality())
-        ttk.Label(right, text="YouTube still lowers the quality when the internet is slow, and can't go higher than "
-                              "the video or live stream offers. OBS reloads its sources a few seconds after a change.",
+        ttk.Label(right, text="YouTube still lowers it on slow internet. OBS reloads its sources after a change.",
                   style="Muted.TLabel", wraplength=px(360), justify="left").pack(anchor="w", pady=(4, 0))
 
         self.section(right, "AUTO RUN")
@@ -2950,6 +3593,27 @@ class App:
                 ttk.Label(right, text=f"The menu bar icon couldn't be created. See {menu_bar_log()}.",
                           style="Muted.TLabel", wraplength=px(360), justify="left").pack(anchor="w")
 
+        # in the right column, so the left one (server, PINs, text size, data) fits the window
+        self.section(right, "UPDATES")
+        self.option_vars["update_check"] = tk.BooleanVar()
+        ttk.Checkbutton(right, text="Check for a new version once a day", variable=self.option_vars["update_check"],
+                        command=lambda: self.store.update(update_check=self.option_vars["update_check"].get())
+                        ).pack(anchor="w")
+        self.option_vars["update_auto_install"] = tk.BooleanVar()
+        ttk.Checkbutton(right, text="Install new versions automatically at 03:00",
+                        variable=self.option_vars["update_auto_install"],
+                        command=lambda: self.store.update(update_auto_install=self.option_vars["update_auto_install"].get())
+                        ).pack(anchor="w")
+        row = ttk.Frame(right)
+        row.pack(fill="x", pady=(6, 0))
+        ttk.Button(row, text="Check now", command=lambda: self.check_updates(manual=True)).pack(side="left")
+        self.update_btn = ttk.Button(row, text="Install update", style="Accent.TButton", command=self.install_update,
+                                     state="disabled")
+        self.update_btn.pack(side="left", padx=(8, 0))
+        self.update_status = ttk.Label(right, text=f"Version {APP_VERSION}, from github.com/{UPDATE_REPO}",
+                                       style="Muted.TLabel", wraplength=px(360), justify="left")
+        self.update_status.pack(anchor="w", pady=(4, 0))
+
     # refresh -------------------------------------------------------------------------------
     def refresh_all(self, reasons: set[str]) -> None:
         self.refresh_status()
@@ -2957,6 +3621,8 @@ class App:
         self.refresh_routes()
         self.refresh_schedule()
         self.refresh_connect()
+        if "web-settings" in reasons:
+            self.refresh_settings()  # changed on the full control page
         if "reset" in reasons:
             self.refresh_settings()
             self.apply_text_size(self.store.get("text_size"), save=False)
@@ -3171,7 +3837,7 @@ class App:
         self.obs_box.configure(values=[route_label(r) for r in routes])
         if routes:
             self.obs_box.current(self.obs_paths.index(old) if old in self.obs_paths else 0)
-        for frame in (self.obs_frame, self.remote_frame, self.control_frame):
+        for frame in (self.obs_frame, self.remote_frame, self.admin_frame, self.control_frame):
             for child in frame.winfo_children():
                 child.destroy()
         obs_path = self.obs_paths[self.obs_box.current()] if routes else "/youtubelink"
@@ -3199,6 +3865,15 @@ class App:
                 ttk.Label(self.remote_frame, text="If a phone can't connect: in Windows, set this Wi-Fi or network to "
                                                   "Private, and allow YouTube OBS Server in Windows Firewall.",
                           style="Muted.TLabel", wraplength=px(780), justify="left").pack(anchor="w")
+        admin_pin = self.store.get("admin_pin")
+        if allow and self.lan and admin_pin:
+            self.url_row(self.admin_frame, f"http://{self.lan[0]}:{port}/admin", what="Full control link")
+            note = f"Admin PIN: {admin_pin}  ·  on this computer no PIN is needed."
+        else:
+            self.url_row(self.admin_frame, self.local_url("/admin"), what="Full control link")
+            note = ("Only this computer can open it. To use it on phones and other computers, set an admin PIN in "
+                    "Settings → Server." if allow else "Only this computer can open it (network access is off).")
+        ttk.Label(self.admin_frame, text=note, style="Muted.TLabel", wraplength=px(780), justify="left").pack(anchor="w")
         target = self.current_target() or {"path": "/youtubelink"}
         query = f"route={target['path']}" + (f"&pin={pin}" if pin else "") + "&link=VIDEO_ID"
         self.url_row(self.control_frame, self.local_url(f"/set?{query}"), open_button=False, what="Control link")
@@ -3208,6 +3883,7 @@ class App:
         self.port_var.set(str(settings["port"]))
         self.network_var.set(settings["allow_network"])
         self.pin_var.set(settings["pin"])
+        self.admin_pin_var.set(settings["admin_pin"])
         for key, var in self.player_vars.items():
             var.set(settings["player"][key])
         self.quality_box.current(self.quality_keys.index(player_quality(settings["player"])))
@@ -3307,11 +3983,17 @@ class App:
             messagebox.showerror("Check the port", f"Port {INSTANCE_PORT} is used by the app itself. Choose another port.", parent=self.root)
             return
         pin = self.pin_var.get().strip()
-        if pin and not PIN_RE.fullmatch(pin):
-            messagebox.showerror("Check the PIN", "Use 4 to 12 letters or numbers, or leave it empty.", parent=self.root)
+        admin_pin = self.admin_pin_var.get().strip()
+        for value, name in ((pin, "remote PIN"), (admin_pin, "admin PIN")):
+            if value and not PIN_RE.fullmatch(value):
+                messagebox.showerror("Check the PIN", f"For the {name}, use 4 to 12 letters or numbers, or leave it empty.",
+                                     parent=self.root)
+                return
+        if admin_pin and admin_pin.lower() == pin.lower():
+            messagebox.showerror("Check the PIN", "Use a different admin PIN from the remote PIN.", parent=self.root)
             return
         old = self.store.snapshot()
-        self.store.update(port=port, allow_network=self.network_var.get(), pin=pin)
+        self.store.update(port=port, allow_network=self.network_var.get(), pin=pin, admin_pin=admin_pin)
         if self.server.running and (old["port"], old["allow_network"]) != (port, self.network_var.get()):
             self.server.stop()
             self.start_server()
