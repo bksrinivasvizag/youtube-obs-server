@@ -37,6 +37,10 @@ class FakeBar:
         self.powering_off_at = time.monotonic()
         self.on_click("power_off")
 
+    def quit_request(self, reason="", sender=""):  # what MacMenuBar._quit_request does with a "quit" Apple event
+        self.last_quit = {"reason": reason, "pid": 123, "sender": sender}
+        self.on_click("outside_quit")
+
     def set_menu(self, entries): pass
     def set_status(self, running, tooltip): pass
     def set_dock_icon(self, visible): pass
@@ -110,7 +114,8 @@ try:
     root.tk.call("::tk::mac::Quit")
     spin(root)
     check("Quit while logging out -> quits", not alive(root) and not server.running)
-    check("logged as quit while logging out", "requested by macOS or another app while logging out" in log())
+    check("logged as quit while logging out",
+          "quit: macOS is logging out, restarting or shutting down (Quit from another app)" in log(), log())
 
     # 3. window open: an outside Quit is obeyed (as before)
     root, win, store, server = make("c")
@@ -143,6 +148,40 @@ try:
     root.tk.call("::tk::mac::Quit"); spin(root)
     check("close button then Vorssaint's Quit: still running", alive(root) and server.running and win.window_hidden)
     win.quit_app(); spin(root)
+
+    # 7. Quit requests read by the app (2.1.9): who sent them and why decide
+    check("four_cc", app.four_cc("quit") == 0x71756974 and app.four_cc_text(app.four_cc("why?")) == "why?")
+    check("restart reason", app.system_quit_reason({"reason": "rest", "sender": ""}) == "restarting")
+    check("shut down reason", app.system_quit_reason({"reason": "shut"}) == "shutting down")
+    check("log out reason", app.system_quit_reason({"reason": "rlgo"}) == "logging out")
+    check("loginwindow without a reason", app.system_quit_reason({"reason": "", "sender": "com.apple.loginwindow"}) != "")
+    check("Vorssaint isn't macOS", app.system_quit_reason({"reason": "", "sender": "com.vorssaint.utils"}) == "")
+    check("no request isn't macOS", app.system_quit_reason(None) == "" and app.system_quit_reason({}) == "")
+
+    root, win, store, server = make("g")
+    bars[-1].quit_request(sender="com.vorssaint.utils"); spin(root)
+    check("hidden: Vorssaint's Quit ignored", alive(root) and server.running)
+    check("hidden: ignored Quit names the sender", "ignored a Quit from com.vorssaint.utils" in log(), log())
+    bars[-1].quit_request(sender="com.apple.dock"); spin(root)
+    check("hidden: a Dock Quit is ignored too", alive(root) and server.running)
+    bars[-1].quit_request(reason="rest", sender="com.apple.loginwindow"); spin(root)
+    check("hidden: Mac restarting -> quits", not alive(root) and not server.running)
+    check("restart logged", "quit: macOS is restarting (Quit from com.apple.loginwindow)" in log(), log())
+
+    root, win, store, server = make("h")
+    bars[-1].quit_request(reason="shut"); spin(root)
+    check("hidden: shut down without a sender -> quits", not alive(root) and not server.running)
+    check("shut down logged", "quit: macOS is shutting down (Quit from another app)" in log(), log())
+
+    root, win, store, server = make("i")
+    bars[-1].quit_request(sender="com.apple.loginwindow"); spin(root)
+    check("hidden: loginwindow Quit without a reason -> quits", not alive(root) and not server.running)
+
+    root, win, store, server = make("j")
+    win.show_window(); spin(root)
+    bars[-1].quit_request(sender="com.apple.dock"); spin(root)
+    check("window open: Dock Quit obeyed", not alive(root) and not server.running)
+    check("Dock Quit logged with the sender", "quit: requested by com.apple.dock" in log(), log())
 finally:
     sys.platform = REAL
 

@@ -148,7 +148,7 @@ A TV icon near the clock (a crossed-out TV while the server is stopped) has the 
 With "Show only in the menu bar" on (the default on a Mac), the app has no Dock icon and closing the window only hides it; the server keeps running. To quit, press **Quit** in the window (beside Start/Stop server) or choose **Quit** in the icon's menu. The line at the bottom of the window says so.
 
 - The hidden window stays open but invisible. Utilities such as **Vorssaint's "Auto Quit"** quit apps whose last window closes, which would stop the server.
-- While hidden, the app also ignores Quit requests from other apps (Vorssaint sends one when someone closes the window with the red button). Logging out, restarting and shutting down still quit it.
+- While hidden, the app also ignores Quit requests from other apps and the Dock (Vorssaint sends one when someone closes the window with the red button). A Quit from macOS logging out, restarting or shutting down always quits it, so the Mac never waits for it. The app reads who sent each Quit and why, and `app.log` names the sender.
 - Can't find the icon (a full menu bar)? Open the app again from Applications: its window comes forward, with **Quit** in it.
 - `app.log` in the settings folder records each start, each quit and why, each ignored Quit, and each server start and stop with what did it.
 

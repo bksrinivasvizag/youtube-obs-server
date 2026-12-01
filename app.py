@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Callable
 
 APP_NAME = "YouTube OBS Server"
-APP_VERSION = "2.1.8"
+APP_VERSION = "2.1.9"
 APP_KEY = "YouTubeOBSServer"            # settings folder, startup entry name
 APP_USER_MODEL_ID = "BrahmaKumaris.YouTubeOBSServer"
 WINDOWS_MUTEX = "YouTubeOBSServerMutex"  # the installer uses this to detect a running copy
@@ -2380,6 +2380,7 @@ class MacMenuBar:
     _instance: "MacMenuBar | None" = None  # the one object that receives clicks
     _imp = None                            # the click callback, kept alive for the life of the process
     _power_imp = None                      # the log-out / power-off callback, kept alive the same way
+    _quit_imp = None                       # the Quit request callback, kept alive the same way
 
     def __init__(self, on_click: Callable[[str], None]):
         import ctypes
@@ -2388,6 +2389,8 @@ class MacMenuBar:
         self.actions: list[str] = []
         self.shown: list = []
         self.powering_off_at = 0.0
+        self.last_quit: dict = {}  # who sent the latest Quit request and why (see _quit_request)
+        self.reads_quit_requests = False
         objc = self.objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
         ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")  # loads NSStatusBar, NSMenu and friends
         objc.objc_getClass.restype = ctypes.c_void_p
@@ -2413,6 +2416,10 @@ class MacMenuBar:
             self.app = self.send(self.cls("NSApplication"), "sharedApplication")
             self._keep_running()
             self._watch_power_off()
+            try:
+                self._take_quit_requests()
+            except Exception:  # noqa: BLE001 - Tk keeps handling Quit requests, as in 2.1.8 and older
+                self.reads_quit_requests = False
             bar = self.send(self.cls("NSStatusBar"), "systemStatusBar")
             item = self.send(bar, "statusItemWithLength:", -1.0, argtypes=(ctypes.c_double,))  # -1 = fit the icon
             if not item:
@@ -2486,18 +2493,70 @@ class MacMenuBar:
     def powering_off(self) -> bool:
         return bool(self.powering_off_at) and time.monotonic() - self.powering_off_at < 300
 
+    def _take_quit_requests(self) -> None:
+        """Receive Quit requests (the "quit" Apple event) here instead of in Tk, to see who sent them and why.
+
+        Tk 8.6 answers them itself and only runs ::tk::mac::Quit, so a restart looked like Vorssaint's Auto Quit and
+        AppKit never announced it (NSWorkspaceWillPowerOffNotification): a Mac couldn't restart while the app was
+        hidden in the menu bar (Srinivas's Mac, 2026-12-01). If this fails, Tk keeps handling them as before.
+        """
+        ct = self.ct
+        manager = self.send(self.cls("NSAppleEventManager"), "sharedAppleEventManager")
+        self.send(manager, "setEventHandler:andSelector:forEventClass:andEventID:", self.target,
+                  self.sel("quitRequest:withReplyEvent:"), four_cc("aevt"), four_cc("quit"), restype=None,
+                  argtypes=(ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.c_uint32))
+        self.reads_quit_requests = True
+
+    def read_quit_request(self, event) -> dict:
+        """The reason ("why?": rest = restart, shut = shut down, rlgo = log out…) and the sender of a Quit request."""
+        ct = self.ct
+        reason = ""
+        for getter in ("attributeDescriptorForKeyword:", "paramDescriptorForKeyword:"):
+            found = self.send(event, getter, four_cc("why?"), argtypes=(ct.c_uint32,))
+            if found:
+                code = (self.send(found, "enumCodeValue", restype=ct.c_uint32)
+                        or self.send(found, "typeCodeValue", restype=ct.c_uint32))
+                if code:
+                    reason = four_cc_text(code)
+                    break
+        found = self.send(event, "attributeDescriptorForKeyword:", four_cc("spid"), argtypes=(ct.c_uint32,))
+        pid = self.send(found, "int32Value", restype=ct.c_int32) if found else 0
+        return {"reason": reason, "pid": pid, "sender": self.process_name(pid) if pid > 0 else ""}
+
+    def process_name(self, pid: int) -> str:
+        """An app's bundle ID (com.vorssaint.utils, com.apple.loginwindow), or the process name."""
+        ct = self.ct
+        running = self.send(self.cls("NSRunningApplication"), "runningApplicationWithProcessIdentifier:", pid,
+                            argtypes=(ct.c_int32,))
+        ident = self.send(running, "bundleIdentifier") if running else None
+        value = self.send(ident, "UTF8String", restype=ct.c_char_p) if ident else None
+        if value:
+            return value.decode("utf-8", "replace")
+        try:
+            buffer = ct.create_string_buffer(256)
+            if ct.CDLL("/usr/lib/libSystem.B.dylib").proc_name(pid, buffer, 256) > 0:
+                return buffer.value.decode("utf-8", "replace")
+        except (OSError, AttributeError):
+            pass
+        return f"process {pid}"
+
     def _make_target(self):
-        """An Objective-C object whose menuClicked: and willPowerOff: methods call back into Python."""
+        """An Objective-C object whose menuClicked:, willPowerOff: and quitRequest:withReplyEvent: methods call
+        back into Python."""
         ct = self.ct
         if MacMenuBar._imp is None:
             MacMenuBar._imp = ct.CFUNCTYPE(None, ct.c_void_p, ct.c_void_p, ct.c_void_p)(MacMenuBar._dispatch)
             MacMenuBar._power_imp = ct.CFUNCTYPE(None, ct.c_void_p, ct.c_void_p, ct.c_void_p)(MacMenuBar._power_off)
+            MacMenuBar._quit_imp = ct.CFUNCTYPE(None, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p)(
+                MacMenuBar._quit_request)
         klass = self.objc.objc_getClass(self.MENU_TARGET_CLASS)
         if not klass:
             klass = self.objc.objc_allocateClassPair(self.cls("NSObject"), self.MENU_TARGET_CLASS, 0)
             self.objc.class_addMethod(klass, self.sel("menuClicked:"), ct.cast(MacMenuBar._imp, ct.c_void_p), b"v@:@")
             self.objc.class_addMethod(klass, self.sel("willPowerOff:"), ct.cast(MacMenuBar._power_imp, ct.c_void_p),
                                       b"v@:@")
+            self.objc.class_addMethod(klass, self.sel("quitRequest:withReplyEvent:"),
+                                      ct.cast(MacMenuBar._quit_imp, ct.c_void_p), b"v@:@@")
             self.objc.objc_registerClassPair(klass)
         return self.send(self.send(klass, "alloc"), "init")
 
@@ -2507,6 +2566,21 @@ class MacMenuBar:
         if bar is not None:
             bar.powering_off_at = time.monotonic()
             bar.on_click("power_off")
+
+    @staticmethod
+    def _quit_request(_self, _cmd, event, _reply) -> None:
+        """A Quit request from macOS (restart, log out…), the Dock or another app. The app decides in its own loop."""
+        bar = MacMenuBar._instance
+        if bar is None:
+            return
+        request = {"reason": "", "pid": 0, "sender": ""}
+        try:
+            if event:
+                request = bar.read_quit_request(event)
+        except Exception:  # noqa: BLE001 - still pass the Quit on, without the details
+            pass
+        bar.last_quit = request
+        bar.on_click("outside_quit")
 
     @staticmethod
     def _dispatch(_self, _cmd, sender) -> None:
@@ -2610,12 +2684,41 @@ def log_event(message: str) -> None:
         pass
 
 
+def four_cc(text: str) -> int:
+    """A four-letter Apple event code ("quit", "why?") as the number macOS uses."""
+    return int.from_bytes(text.encode("mac_roman"), "big")
+
+
+def four_cc_text(code: int) -> str:
+    return int(code).to_bytes(4, "big").decode("mac_roman", "replace")
+
+
+# The reason macOS gives in a Quit request ("why?") when it logs out, restarts or shuts down.
+QUIT_REASONS = {"rest": "restarting", "rrst": "restarting", "shut": "shutting down", "rsdn": "shutting down",
+                "rlgo": "logging out", "logo": "logging out"}
+SYSTEM_QUIT_SENDERS = ("com.apple.loginwindow", "loginwindow")  # what sends them
+
+
+def system_quit_reason(request: dict | None) -> str:
+    """'restarting', 'shutting down' or 'logging out' when a Quit request comes from macOS doing that; '' for a Quit
+    from the Dock or another app (such as Vorssaint's Auto Quit)."""
+    if not request:
+        return ""
+    reason = QUIT_REASONS.get(str(request.get("reason") or ""), "")
+    if reason:
+        return reason
+    if str(request.get("sender") or "") in SYSTEM_QUIT_SENDERS:
+        return "logging out, restarting or shutting down"
+    return ""
+
+
 def start_menu_bar(on_click: Callable[[str], None]) -> "MacMenuBar | None":
     """Create the macOS menu bar icon. Never fails the app: problems are written to menubar.log."""
     import traceback
     try:
         bar = MacMenuBar(on_click)
-        message = f"{time.strftime('%Y-%m-%d %H:%M:%S')} menu bar icon ready (version {APP_VERSION})\n"
+        message = (f"{time.strftime('%Y-%m-%d %H:%M:%S')} menu bar icon ready (version {APP_VERSION}); Quit requests "
+                   f"{'read by the app' if bar.reads_quit_requests else 'left to Tk'}\n")
     except Exception:  # noqa: BLE001 - the app works without the icon
         bar = None
         message = f"{time.strftime('%Y-%m-%d %H:%M:%S')} menu bar icon failed:\n{traceback.format_exc()}"
@@ -4371,6 +4474,8 @@ class App:
             self.quit_app()
         elif action == "update":
             self.install_update()
+        elif action == "outside_quit":  # a Quit request, read by MacMenuBar._quit_request
+            self.on_outside_quit(getattr(self.menubar, "last_quit", None))
         elif action == "power_off":
             log_event("macOS is logging out, restarting or shutting down")
             if self.quit_ignored_at and time.monotonic() - self.quit_ignored_at < 120:
@@ -4953,20 +5058,27 @@ class App:
                 return
         self.shutdown_now("quit: Quit in the app")
 
-    def on_outside_quit(self) -> None:
+    def on_outside_quit(self, request: dict | None = None) -> None:
         """A Quit from macOS or another app (the Dock, logging out, a tool like Vorssaint's "Auto Quit").
 
+        request: who sent it and why, when MacMenuBar read the Quit request (::tk::mac::Quit, ⌘Q, has none).
         While the app is hidden in the menu bar it keeps serving OBS and ignores such requests: Vorssaint sends
-        one whenever someone closes the window with the red button. Logging out, restarting and shutting down
-        still quit it, and the app's own Quit always works.
+        one whenever someone closes the window with the red button. A Quit from macOS logging out, restarting or
+        shutting down always quits it (otherwise the Mac won't restart), and so does the app's own Quit.
         """
-        powering_off = bool(self.menubar and self.menubar.powering_off)
-        if self.menu_bar_only() and self.window_hidden and not powering_off:
+        sender = str((request or {}).get("sender") or "another app")
+        system = system_quit_reason(request)
+        if not system and self.menubar and self.menubar.powering_off:
+            system = "logging out, restarting or shutting down"
+        if self.menu_bar_only() and self.window_hidden and not system:
             self.quit_ignored_at = time.monotonic()
-            log_event("ignored a Quit from another app while hidden in the menu bar (for example Vorssaint's Auto "
-                      "Quit); use Quit in the menu bar menu to quit")
+            log_event(f"ignored a Quit from {sender} while hidden in the menu bar (for example Vorssaint's Auto "
+                      "Quit); use Quit in the window or the menu bar menu to quit")
             return
-        self.shutdown_now("quit: requested by macOS or another app" + (" while logging out" if powering_off else ""))
+        if system:
+            self.shutdown_now(f"quit: macOS is {system} (Quit from {sender})")
+        else:
+            self.shutdown_now(f"quit: requested by {sender}")
 
     def shutdown_now(self, reason: str) -> None:
         log_event(reason)

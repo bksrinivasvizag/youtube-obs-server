@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.9
+
+- **Fixed: a Mac couldn't restart or shut down while the app was hidden in the menu bar** ("Your Mac hasn't restarted because YouTube OBS Server failed to quit"). The app ignores Quit requests while hidden, so Vorssaint's Auto Quit can't stop the server, but it couldn't tell macOS's own Quit from Vorssaint's: the Mac app's Tk answered every Quit request itself, so macOS's "logging out / restarting / shutting down" notice never arrived. The app now receives Quit requests itself and reads the reason and sender macOS attaches. A Quit for log out, restart or shut down (or any Quit from macOS's loginwindow) quits at once; a Quit from Vorssaint or the Dock is still ignored while hidden. Affected every Mac version since 2.1.2.
+- `app.log` names who sent each Quit (for example `com.vorssaint.utils`, or "macOS is restarting"), and `menubar.log` says whether the app reads Quit requests itself.
+
 ## 2.1.8
 
 - **Quit button on the Mac.** The window has a **Quit** button beside Start/Stop server (it asks first while the server is running). Before, with "Show only in menu bar" on, Quit was only in the menu bar icon's menu, so the app couldn't be quit when the icon couldn't be found: ✕ only hides the window, and Quit requests from other apps are ignored while it is hidden. The bottom line of the window says how it works: "✕ hides the window; the server keeps running. To quit: Quit, or the menu bar icon → Quit".
