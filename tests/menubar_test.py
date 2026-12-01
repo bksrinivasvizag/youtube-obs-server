@@ -100,11 +100,15 @@ try:
     check("menu has the actions", [e[1] for e in bar.entries if e and e[1]] ==
           ["window", "remote", "copy", "stop", "menu_bar_only", "quit"], bar.entries)
     check("tooltip", bar.status == (True, f"{app.APP_NAME}: Running on port {server.port}"), bar.status)
+    check("Mac: Quit button in the window", win.quit_btn is not None and win.quit_btn.cget("text") == "Quit")
+    hint = win.message.cget("text")
+    check("Mac: bottom line says ✕ hides and how to quit", hint == app.close_hint(True) and "✕ hides the window" in hint
+          and "Quit" in hint, hint)
 
     bar.click("stop"); spin(root)
     check("Stop Server stops it", not server.running)
     check("menu now offers Start Server", "Start Server" in bar.titles() and "○ Server stopped" in bar.titles(), bar.titles())
-    check("icon dimmed while stopped", bar.status[0] is False)
+    check("icon shows stopped", bar.status[0] is False)
     bar.click("start"); spin(root)
     check("Start Server starts it", server.running)
 
@@ -135,6 +139,9 @@ try:
     check("toggle off: Dock icon back", bar.dock[-1] is True, bar.dock)
     check("toggle off: settings checkbox follows", win.option_vars["menu_bar_only"].get() is False)
     check("toggle off: menu check mark gone", ("Show Only in Menu Bar", "menu_bar_only", False) in bar.entries)
+    win.show_close_hint()
+    check("toggle off: bottom line says ✕ quits", win.message.cget("text") == "To quit: Quit or ✕",
+          win.message.cget("text"))
     win.on_close(); spin(root, 0.2)
     destroyed = False
     try:
@@ -159,7 +166,19 @@ try:
     spin(root, 0.5)
     check("sign-in start hides to the menu bar", win.window_hidden and float(root.attributes("-alpha")) == 0.0
           and root.state() == "normal", (win.window_hidden, root.state()))
-    win.quit_app(); spin(root, 0.2)
+    bar = bars[-1]
+    bar.click("window"); spin(root)
+    asked = []
+    app.messagebox.askyesno = lambda *a, **k: asked.append(a[0]) or True
+    win.quit_btn.invoke(); spin(root, 0.2)
+    try:
+        root.state(); gone = False
+    except app.tk.TclError:
+        gone = True
+    check("Quit button: asks, stops the server and quits", asked == ["Quit YouTube OBS Server?"] and gone
+          and not server.running, (asked, gone, server.running))
+    check("Quit button: logged", "quit: Quit in the app" in (tmp / "app.log").read_text(encoding="utf-8"))
+    app.messagebox.askyesno = lambda *a, **k: True
 
     # 4. Mac where the icon couldn't be made: behaves like before ------------------------------
     root, win, store, server = make("darwin", lambda on_click: None, name="mac4")
@@ -179,6 +198,7 @@ try:
     check("Windows: menu_bar_only off by default", store.get("menu_bar_only") is False)
     check("Windows: sign-in start minimizes as before", root.state() == "iconic", root.state())
     check("Windows: no menu bar checkbox", "menu_bar_only" not in win.option_vars)
+    check("Windows: no Quit button (✕ and the taskbar menu close it)", win.quit_btn is None)
     win.on_close(); spin(root, 0.2)
     check("Windows: close while running -> taskbar, server keeps running",
           root.state() == "iconic" and server.running, root.state())
@@ -189,6 +209,55 @@ try:
     except app.tk.TclError:
         gone = True
     check("Windows: close with the server stopped -> quits", gone)
+
+    # 6. The real MacMenuBar's icon, with a stand-in for the Objective-C calls ----------------------
+    import ctypes
+
+    class FakeObjc:
+        def objc_autoreleasePoolPush(self):
+            return 1
+
+        def objc_autoreleasePoolPop(self, _pool):
+            pass
+
+    def fake_mac_bar(symbols):
+        mac = object.__new__(app.MacMenuBar)
+        mac.ct, mac.objc, mac.button, mac.icon_running = ctypes, FakeObjc(), "button", None
+        calls = []
+
+        def send(receiver, selector, *args, restype="object", argtypes=()):
+            calls.append((selector, args))
+            if selector == "imageWithSystemSymbolName:accessibilityDescription:":
+                return ("image", args[0][1]) if args[0][1] in symbols else None
+            return None
+        mac.send = send
+        mac.responds = lambda _receiver, _selector: bool(symbols)  # macOS 10.x has no symbols at all
+        mac.cls = lambda name: name
+        mac.text = lambda value: ("text", value)
+        return mac, calls
+
+    def shown(calls):
+        images = [a[0] for s, a in calls if s == "setImage:"]
+        titles = [a[0][1] for s, a in calls if s == "setTitle:"]
+        return (images[-1] if images else "-"), (titles[-1] if titles else "-")
+
+    mac, calls = fake_mac_bar({"play.tv", "tv.slash", "play.slash"})
+    mac.set_status(True, "running")
+    check("icon: play.tv while running", shown(calls) == (("image", "play.tv"), ""), shown(calls))
+    mac.set_status(False, "stopped")
+    check("icon: crossed-out TV while stopped", shown(calls) == (("image", "tv.slash"), ""), shown(calls))
+    check("icon: never dimmed", not any(s == "setAppearsDisabled:" for s, _a in calls), [s for s, _a in calls])
+    calls.clear()
+    mac.set_status(False, "still stopped")
+    check("icon: unchanged state only updates the tooltip", [s for s, _a in calls] == ["setToolTip:"], calls)
+    mac, calls = fake_mac_bar({"play.tv", "play.slash"})
+    mac.set_status(False, "stopped")
+    check("icon: falls back to play.slash", shown(calls)[0] == ("image", "play.slash"), shown(calls))
+    mac, calls = fake_mac_bar(set())
+    mac.set_status(True, "running")
+    check("icon: no symbols -> the word OBS", shown(calls) == (None, "OBS"), shown(calls))
+    mac.set_status(False, "stopped")
+    check("icon: no symbols, stopped -> OBS off", shown(calls) == (None, "OBS off"), shown(calls))
 finally:
     sys.platform = REAL_PLATFORM
 

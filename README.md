@@ -143,17 +143,19 @@ The port and network access are changed only in the app itself, because changing
 
 ## macOS: the menu bar icon
 
-A TV icon near the clock shows whether the server is running, what's playing, and has **Open Window**, **Open Phone Remote**, **Copy OBS URL**, **Start/Stop Server**, **Show Only in Menu Bar** and **Quit**.
+A TV icon near the clock (a crossed-out TV while the server is stopped) has the server's state, what's playing, **Open Window**, **Open Phone Remote**, **Copy OBS URL**, **Start/Stop Server**, **Show Only in Menu Bar** and **Quit**. In System Settings → Menu Bar, macOS lists the icon as "python3".
 
-With "Show only in the menu bar" on (the default on a Mac), the app has no Dock icon and closing the window only hides it; the server keeps running. Use **Quit** in the menu to quit.
+With "Show only in the menu bar" on (the default on a Mac), the app has no Dock icon and closing the window only hides it; the server keeps running. To quit, press **Quit** in the window (beside Start/Stop server) or choose **Quit** in the icon's menu. The line at the bottom of the window says so.
 
 - The hidden window stays open but invisible. Utilities such as **Vorssaint's "Auto Quit"** quit apps whose last window closes, which would stop the server.
 - While hidden, the app also ignores Quit requests from other apps (Vorssaint sends one when someone closes the window with the red button). Logging out, restarting and shutting down still quit it.
-- `app.log` in the settings folder records each start, each quit and why, and each ignored Quit.
+- Can't find the icon (a full menu bar)? Open the app again from Applications: its window comes forward, with **Quit** in it.
+- `app.log` in the settings folder records each start, each quit and why, each ignored Quit, and each server start and stop with what did it.
 
 ## Troubleshooting
 
-- **"Port 8081 is in use":** another program uses the port. Close it, or choose another port in Settings and update the URLs in OBS. On a Mac this is often an old hand-made `server.py` (LaunchAgent `com.youtube.obs.server`); the app offers to turn it off.
+- **"Port 8081 is in use":** another program uses the port. Close it, or choose another port in Settings and update the URLs in OBS. On a Mac this is often an old hand-made `server.py` (LaunchAgent `com.youtube.obs.server`); the app offers to turn it off. When the app opens and the port is busy, it keeps trying for 30 seconds first ("Port 8081 busy, retrying…"), so a copy that is just quitting has time to let go of it.
+- **OBS shows nothing and the server is stopped:** `app.log` says when the server stopped and how (the window's button, the menu bar menu, new settings, or a port that stayed busy).
 - **A phone can't open the remote:** the phone and computer must be on the same network; on Windows set the network to **Private** and allow the app in Windows Firewall.
 - **A channel shows "This video is unavailable":** the channel isn't live. Right-click the source in OBS and choose **Refresh** once it is.
 - **YouTube's title and buttons show for a few seconds when switching scenes in OBS:** OBS reloads the source when "Refresh browser when scene becomes active" or "Shutdown source when not visible" is ticked. Untick both to keep the sources playing in the background.

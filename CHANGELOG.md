@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.1.8
+
+- **Quit button on the Mac.** The window has a **Quit** button beside Start/Stop server (it asks first while the server is running). Before, with "Show only in menu bar" on, Quit was only in the menu bar icon's menu, so the app couldn't be quit when the icon couldn't be found: ✕ only hides the window, and Quit requests from other apps are ignored while it is hidden. The bottom line of the window says how it works: "✕ hides the window; the server keeps running. To quit: Quit, or the menu bar icon → Quit".
+- **Easier-to-see menu bar icon.** It stays full strength and shows a crossed-out TV while the server is stopped, instead of a dimmed TV that was easy to miss in a full menu bar.
+- **Server starts and stops are written to `app.log`**, with what did it (app opened, at sign-in, the window's button, the menu bar menu, new settings), and why a start failed.
+- **A busy port when the app opens is tried again for 30 seconds** ("Port 8081 busy, retrying…") before giving up, so a copy that is just quitting has time to let go of the port.
+- `app --quit` on a Mac is logged as "asked to stop and close (--quit)" (it said "taskbar menu", which is Windows).
+
 ## 2.1.7
 
 - **Fixed in-app updates on the Mac.** The updater keeps the previous `app.py` as `app-before-update.py`; it was copied read-only (like the app's own `app.py`), so the next update couldn't replace it and stopped with *Permission denied*. The backup is now replaced and kept writable. Macs on 2.1.6 or older still run the old updater: to update them once, make the old backup writable (`chmod u+w ~/Library/Application\ Support/YouTubeOBSServer/app-before-update.py`) or install the disk image.

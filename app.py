@@ -31,12 +31,14 @@ from pathlib import Path
 from typing import Callable
 
 APP_NAME = "YouTube OBS Server"
-APP_VERSION = "2.1.7"
+APP_VERSION = "2.1.8"
 APP_KEY = "YouTubeOBSServer"            # settings folder, startup entry name
 APP_USER_MODEL_ID = "BrahmaKumaris.YouTubeOBSServer"
 WINDOWS_MUTEX = "YouTubeOBSServerMutex"  # the installer uses this to detect a running copy
 DEFAULT_PORT = 8081
 INSTANCE_PORT = 47831                    # private port used only to keep a single copy running
+START_RETRY_SECONDS = 30                 # when the app opens and its port is still busy, keep trying this long
+START_RETRY_INTERVAL_MS = 2000
 INSTANCE_HELLO = b"YTOBS-SHOW\n"
 INSTANCE_QUIT = b"YTOBS-QUIT\n"             # "Stop server and close" in the Windows taskbar menu
 INSTANCE_REPLY = b"YTOBS-OK\n"
@@ -2417,15 +2419,8 @@ class MacMenuBar:
                 raise OSError("macOS didn't create the menu bar item")
             self.item = self.send(item, "retain")  # the status bar doesn't keep it alive by itself
             self.button = self.send(self.item, "button")
-            image = None
-            if self.responds(self.cls("NSImage"), "imageWithSystemSymbolName:accessibilityDescription:"):
-                image = self.send(self.cls("NSImage"), "imageWithSystemSymbolName:accessibilityDescription:",
-                                  self.text("play.tv"), self.text(APP_NAME), argtypes=(ctypes.c_void_p, ctypes.c_void_p))
-            if image:
-                self.send(image, "setTemplate:", True, restype=None, argtypes=(ctypes.c_bool,))  # follows light/dark
-                self.send(self.button, "setImage:", image, restype=None, argtypes=(ctypes.c_void_p,))
-            else:
-                self.send(self.button, "setTitle:", self.text("OBS"), restype=None, argtypes=(ctypes.c_void_p,))
+            self.icon_running: bool | None = None
+            self.show_icon(True)
             self.send(self.item, "setMenu:", self.menu, restype=None, argtypes=(ctypes.c_void_p,))
         finally:
             objc.objc_autoreleasePoolPop(pool)
@@ -2558,11 +2553,36 @@ class MacMenuBar:
         ct = self.ct
         pool = self.objc.objc_autoreleasePoolPush()
         try:
-            if self.responds(self.button, "setAppearsDisabled:"):  # a dimmed icon while the server is stopped
-                self.send(self.button, "setAppearsDisabled:", not running, restype=None, argtypes=(ct.c_bool,))
+            if running != self.icon_running:
+                self.show_icon(running)
             self.send(self.button, "setToolTip:", self.text(tooltip), restype=None, argtypes=(ct.c_void_p,))
         finally:
             self.objc.objc_autoreleasePoolPop(pool)
+
+    # SF Symbols, the first one this macOS has: a TV with a play sign while serving, crossed out while stopped
+    ICON_RUNNING = ("play.tv",)
+    ICON_STOPPED = ("tv.slash", "play.slash")
+
+    def show_icon(self, running: bool) -> None:
+        """Always a full-strength icon. A dimmed one (2.1.7 and older) was easy to miss in a full menu bar."""
+        ct = self.ct
+        image = None
+        if self.responds(self.cls("NSImage"), "imageWithSystemSymbolName:accessibilityDescription:"):
+            description = self.text(f"{APP_NAME}: " + ("running" if running else "server stopped"))
+            for name in self.ICON_RUNNING if running else self.ICON_STOPPED:
+                image = self.send(self.cls("NSImage"), "imageWithSystemSymbolName:accessibilityDescription:",
+                                  self.text(name), description, argtypes=(ct.c_void_p, ct.c_void_p))
+                if image:
+                    break
+        if image:
+            self.send(image, "setTemplate:", True, restype=None, argtypes=(ct.c_bool,))  # follows light/dark
+            self.send(self.button, "setImage:", image, restype=None, argtypes=(ct.c_void_p,))
+            self.send(self.button, "setTitle:", self.text(""), restype=None, argtypes=(ct.c_void_p,))
+        else:  # macOS 10.x has no symbols: a word instead
+            self.send(self.button, "setImage:", None, restype=None, argtypes=(ct.c_void_p,))
+            self.send(self.button, "setTitle:", self.text("OBS" if running else "OBS off"), restype=None,
+                      argtypes=(ct.c_void_p,))
+        self.icon_running = running
 
     def set_dock_icon(self, visible: bool) -> None:
         """Show the app in the Dock (regular app) or only in the menu bar (accessory app)."""
@@ -3579,6 +3599,7 @@ class App:
         self.events: queue.Queue = queue.Queue()
         self.lan: list[str] = []
         self.server_error = ""
+        self.start_retry_job = None  # see start_server
         self.flash_job = None
         self.ftb_job = None  # the FTB button's flashing while faded to black
         self.ftb_bright = False
@@ -3632,7 +3653,8 @@ class App:
             root.after(300, lambda: self.offer_old_server_shutdown(old_servers, start))
         else:
             if start:
-                self.start_server(quiet=True)
+                self.start_server(quiet=True, why="at sign-in" if at_login else "app opened",
+                                  retry_until=time.monotonic() + START_RETRY_SECONDS)
             if at_login and store.get("start_minimized"):
                 root.after(200, self.hide_window)
         scheduler.start()
@@ -3652,8 +3674,9 @@ class App:
                     reasons.add(payload)
                 elif kind == "show":
                     self.show_window()
-                elif kind == "quit":
-                    self.shutdown_now(f"quit: {JUMP_LIST_QUIT} (taskbar menu)")
+                elif kind == "quit":  # `app --quit`: the Windows taskbar menu, or a script
+                    self.shutdown_now(f"quit: {JUMP_LIST_QUIT} (taskbar menu)" if sys.platform == "win32"
+                                      else "quit: asked to stop and close (--quit)")
                 elif kind == "call":
                     payload()
                 elif kind == "flash":
@@ -3895,7 +3918,12 @@ class App:
         self.message.configure(text=message, style="Bad.TLabel" if bad else "Good.TLabel")
         if self.flash_job:
             self.root.after_cancel(self.flash_job)
-        self.flash_job = self.root.after(5000, lambda: self.message.configure(text=close_hint(), style="Muted.TLabel"))
+        self.flash_job = self.root.after(5000, self.show_close_hint)
+
+    def show_close_hint(self) -> None:
+        """Put the how-to-close line back at the bottom (after a message, or when the menu bar setting changes)."""
+        self.flash_job = None
+        self.message.configure(text=close_hint(self.menu_bar_only()), style="Muted.TLabel")
 
     def copy(self, text: str, what: str = "Link") -> None:
         self.root.clipboard_clear()
@@ -3953,6 +3981,10 @@ class App:
         status.pack(side="right", anchor="s")
         self.status_dot = tk.Label(status, text="●", bg=CARD, fg=MUTED, font=ui_font(13))
         self.status_dot.pack(side="left")
+        self.quit_btn = None
+        if sys.platform == "darwin":  # on a Mac the window has no other Quit (✕ only hides it into the menu bar)
+            self.quit_btn = ttk.Button(status, text="Quit", command=self.quit_app, width=6)
+            self.quit_btn.pack(side="right", padx=(8, 0))
         self.power_btn = ttk.Button(status, text="Start server", style="Accent.TButton", command=self.toggle_server, width=12)
         self.power_btn.pack(side="right")
         self.ftb_btn = ttk.Button(status, text="FTB", style="FTB.TButton", command=self.toggle_black, width=5)
@@ -3980,7 +4012,7 @@ class App:
 
         footer = ttk.Frame(outer)
         footer.pack(side="bottom", fill="x", pady=(6, 0), before=self.notebook)  # packed first, so never cut off
-        self.message = ttk.Label(footer, text=close_hint(), style="Muted.TLabel")  # messages show here for 5 s
+        self.message = ttk.Label(footer, text=close_hint(self.menu_bar_only()), style="Muted.TLabel")  # messages: 5 s
         self.message.pack(side="left")
         ttk.Label(footer, text=f"Version {APP_VERSION}", style="Muted.TLabel").pack(side="right")
         self.footer_update_btn = ttk.Button(footer, text="Update", style="Accent.TButton", command=self.install_update)
@@ -4328,11 +4360,11 @@ class App:
         elif action == "copy":
             self.copy(self.local_url(target["path"]), "OBS URL")
         elif action == "start":
-            self.start_server(quiet=True)
+            self.start_server(quiet=True, why="menu bar menu")
             if not self.server.running:
                 self.show_window()  # the reason is shown in the window
         elif action == "stop":
-            self.stop_server()
+            self.stop_server("menu bar menu")
         elif action == "menu_bar_only":
             self.set_menu_bar_only(not self.store.get("menu_bar_only"))
         elif action == "quit":
@@ -4352,6 +4384,8 @@ class App:
             self.menubar.set_dock_icon(not enabled)
             if not self.window_hidden or not enabled:
                 self.show_window()  # changing the Dock setting can send the window behind other apps
+        if not self.flash_job:
+            self.show_close_hint()  # ✕ hides or quits now
         self.refresh_menu_bar()
 
     def refresh_status(self) -> None:
@@ -4562,18 +4596,37 @@ class App:
     # server --------------------------------------------------------------------------------
     def toggle_server(self) -> None:
         if self.server.running:
-            self.stop_server()
+            self.stop_server("Stop server in the window")
         else:
-            self.start_server()
+            self.start_server(why="Start server in the window")
 
-    def start_server(self, quiet: bool = False) -> None:
+    def start_server(self, quiet: bool = False, why: str = "", retry_until: float = 0.0) -> None:
+        """Start the web server; starts and failures go to app.log. retry_until (a time.monotonic() deadline): while
+        the port is busy, try again every couple of seconds until then (used when the app opens, in case the copy
+        that just quit hasn't let go of the port yet)."""
+        if self.start_retry_job:
+            self.root.after_cancel(self.start_retry_job)
+            self.start_retry_job = None
+        if self.server.running:
+            self.refresh_status()
+            return
+        port = self.store.get("port")
         try:
             self.server.start()
             self.server_error = ""
+            log_event(f"server started on port {self.server.port}" + (f" ({why})" if why else ""))
         except OSError as exc:
-            port = self.store.get("port")
-            self.server_error = f"Port {port} is in use"
             old_servers = legacy_mac_agents()
+            if retry_until and time.monotonic() < retry_until and not old_servers:
+                if not self.server_error:
+                    log_event(f"server: port {port} is in use ({exc}); trying again for up to {START_RETRY_SECONDS} s")
+                self.server_error = f"Port {port} busy, retrying…"
+                self.refresh_status()
+                self.start_retry_job = self.root.after(START_RETRY_INTERVAL_MS,
+                                                       lambda: self.start_server(quiet, why, retry_until))
+                return
+            log_event(f"server couldn't start on port {port}: {exc}")
+            self.server_error = f"Port {port} is in use"
             if old_servers and not quiet:
                 self.refresh_status()
                 self.offer_old_server_shutdown(old_servers, True)
@@ -4603,7 +4656,7 @@ class App:
                 "Choose No to keep the old server. This app won't ask again when it opens.", parent=self.root):
             self.store.update(keep_old_mac_server=True)
             if start_after:
-                self.start_server(quiet=True)
+                self.start_server(quiet=True, why="old server kept")
             return
         self.power_btn.configure(state="disabled")
         self.flash("Turning off the old server…")
@@ -4630,13 +4683,23 @@ class App:
         else:
             self.flash("The old server is turned off. Its sign-in file is in this app's settings folder.")
         if start_after:
-            self.start_server(quiet=True)
+            self.start_server(quiet=True, why="old server turned off")
 
-    def stop_server(self) -> None:
+    def stop_server(self, why: str = "") -> None:
+        if self.start_retry_job:
+            self.root.after_cancel(self.start_retry_job)
+            self.start_retry_job = None
+        if self.server.running:
+            log_event("server stopped" + (f" ({why})" if why else ""))
         self.server.stop()
         self.server_error = ""
         self.refresh_status()
         self.flash("Server stopped. OBS sources and the remote won't load until you start it again.")
+
+    def restart_server(self, why: str) -> None:
+        log_event(f"server restarting ({why})")
+        self.server.stop()
+        self.start_server(why=why)
 
     def apply_server_settings(self) -> None:
         try:
@@ -4662,8 +4725,7 @@ class App:
         old = self.store.snapshot()
         self.store.update(port=port, allow_network=self.network_var.get(), pin=pin, admin_pin=admin_pin)
         if self.server.running and (old["port"], old["allow_network"]) != (port, self.network_var.get()):
-            self.server.stop()
-            self.start_server()
+            self.restart_server("new port or network setting")
             if self.server.running:
                 self.flash("Server restarted with the new settings. Update the URL in OBS if the port changed.")
         else:
@@ -4865,8 +4927,7 @@ class App:
             return
         self.store.reset()
         if self.server.running:
-            self.server.stop()
-            self.start_server()
+            self.restart_server("all settings reset")
         self.flash("All settings reset.")
 
     # closing -------------------------------------------------------------------------------
@@ -4910,6 +4971,9 @@ class App:
     def shutdown_now(self, reason: str) -> None:
         log_event(reason)
         self.closing = True
+        if self.start_retry_job:
+            self.root.after_cancel(self.start_retry_job)
+            self.start_retry_job = None
         self.scheduler.stop()
         self.server.stop()
         self.root.destroy()
@@ -5025,11 +5089,13 @@ def set_windows_jump_list(exe: str, app_id: str = APP_USER_MODEL_ID) -> None:
                 call(obj, 2)()                               # Release
 
 
-def close_hint() -> str:
-    """The line at the bottom of the window between messages: how to close the app (Windows and Linux; on a Mac,
-    Quit is in the menu bar menu)."""
+def close_hint(menu_bar_only: bool = False) -> str:
+    """The line at the bottom of the window between messages: how to close the app. menu_bar_only: the Mac app lives
+    in the menu bar, so ✕ only hides the window."""
     if sys.platform == "darwin":
-        return ""
+        if menu_bar_only:
+            return "✕ hides the window; the server keeps running.   To quit: Quit, or the menu bar icon → Quit"
+        return "To quit: Quit or ✕"
     hint = "To close the app:   1. Stop server, then ✕"
     if sys.platform == "win32":
         hint += f"     2. Right-click the taskbar icon → {JUMP_LIST_QUIT}"
