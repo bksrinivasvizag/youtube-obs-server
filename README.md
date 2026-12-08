@@ -1,5 +1,14 @@
 # YouTube OBS Server
 
+## Download YouTube OBS Server 2.1.10
+
+| Computer | Download |
+|---|---|
+| **Windows** | [YouTubeOBSServer-Setup-2.1.10.exe](https://github.com/bksrinivasvizag/youtube-obs-server/releases/download/v2.1.10/YouTubeOBSServer-Setup-2.1.10.exe) |
+| **Mac** (new install; the app then updates itself to the newest version) | [YouTubeOBSServer-2.1.9.dmg](https://github.com/bksrinivasvizag/youtube-obs-server/releases/download/v2.1.10/YouTubeOBSServer-2.1.9.dmg) |
+
+Checksums are in `SHA256SUMS.txt` on the [Releases page](https://github.com/bksrinivasvizag/youtube-obs-server/releases/latest), where newer versions appear.
+
 A small desktop app that serves YouTube live channels, videos and playlists at simple local web addresses (for example `http://127.0.0.1:8081/peace`) for OBS Browser sources, with a phone remote to change what plays. Serving the YouTube player from a local page avoids YouTube's embed error 153 in OBS.
 
 It runs on Windows, macOS and Linux, and needs only Python 3.10+ and its standard library (Tkinter for the window).
