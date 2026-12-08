@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Callable
 
 APP_NAME = "YouTube OBS Server"
-APP_VERSION = "2.1.9"
+APP_VERSION = "2.1.10"
 APP_KEY = "YouTubeOBSServer"            # settings folder, startup entry name
 APP_USER_MODEL_ID = "BrahmaKumaris.YouTubeOBSServer"
 WINDOWS_MUTEX = "YouTubeOBSServerMutex"  # the installer uses this to detect a running copy
@@ -261,7 +261,13 @@ def lookup_channel(url: str, timeout: float = 10) -> tuple[str, str]:
 
 
 def fetch_title(kind: str, value: str, timeout: float = 8) -> str:
-    """Video or playlist title from YouTube's public oEmbed endpoint. Returns "" when unavailable."""
+    """A video's or playlist's title (from YouTube's public oEmbed endpoint), or a live channel's name (from its
+    channel page). Returns "" when unavailable."""
+    if kind == "channel":
+        try:
+            return lookup_channel(f"https://www.youtube.com/channel/{value}", timeout)[1][:200]
+        except Exception:  # noqa: BLE001 - a missing name is never an error
+            return ""
     if kind == "video":
         url = f"https://www.youtube.com/watch?v={value}"
     elif kind == "playlist":
@@ -442,6 +448,8 @@ def normalize_route(raw: dict) -> dict:
         "switchable": bool(raw.get("switchable", False)),
         "title": str(raw.get("title", "")).strip()[:200],
         "black": bool(raw.get("black", False)),  # black screen: OBS shows black, nothing plays
+        # a channel left out of the channel lists (phone remote, Now playing, schedule); its OBS address still works
+        "hidden": bool(raw.get("hidden", False)),
     }
 
 
@@ -631,6 +639,7 @@ class Store:
         self._commit("routes")
 
     def save_route(self, original_path: str | None, route: dict) -> None:
+        keep_hidden = isinstance(route, dict) and "hidden" not in route  # the route editors don't change Hide/Show
         route = normalize_route(route)
         with self.lock:
             routes = self.data["routes"]
@@ -643,8 +652,22 @@ class Store:
             else:
                 if (routes[index]["type"], routes[index]["source"]) == (route["type"], route["source"]) and not route["title"]:
                     route["title"] = routes[index].get("title", "")
+                if keep_hidden:
+                    route["hidden"] = routes[index].get("hidden", False)
                 routes[index] = route
         self._commit("routes")
+
+    def set_route_hidden(self, path: str, hidden: bool) -> dict:
+        """Hide a channel from the channel lists (phone remote, Now playing, schedule), or show it again. Its OBS
+        address, control links and schedule items that use it keep working."""
+        with self.lock:
+            route = next((r for r in self.data["routes"] if r["path"].lower() == path.lower()), None)
+            if route is None:
+                raise SourceError(f"There is no route called {path}.")
+            route["hidden"] = bool(hidden)
+            result = dict(route)
+        self._commit("routes")
+        return result
 
     def delete_route(self, path: str) -> None:
         with self.lock:
@@ -745,12 +768,22 @@ class Store:
         self._commit("reset")
 
 
+def fill_title_later(store: Store, kind: str, source: str) -> None:
+    """Look up a missing title in the background: a video's or playlist's title, or a live channel's name (so a pasted
+    https://www.youtube.com/channel/UC…/live shows as the channel's name, not its ID). Every route, recent item and
+    untitled schedule item with that source gets it."""
+    threading.Thread(target=lambda: store.set_title(kind, source, fetch_title(kind, source)), daemon=True).start()
+
+
 def play_input(store: Store, path: str, text: str) -> dict:
-    """Resolve pasted text and play it on a route; fetches the title in the background."""
+    """Resolve pasted text and play it on a route; fetches the title (or the channel's name) in the background.
+
+    A channel (its ID, a /channel/UC…/live or @handle/live link) is saved by its channel ID and plays whatever the
+    channel streams live now, so it keeps working when one broadcast ends and the next gets a new link."""
     kind, source, name = resolve_input(text)
     route = store.play(path, kind, source, name)
-    if kind in ("video", "playlist") and not route.get("title"):
-        threading.Thread(target=lambda: store.set_title(kind, source, fetch_title(kind, source)), daemon=True).start()
+    if not route.get("title"):
+        fill_title_later(store, kind, source)
     return route
 
 
@@ -1210,7 +1243,7 @@ button.danger{background:#d32f2f;color:#fff}
     $('ftb').title = r.black ? 'Faded to black. Press to play again.' : 'Fade to black: OBS fades to black and the channel stops';
     $('next').textContent = state.next ? 'Next scheduled change: ' + state.next : '';
     $('next').classList.toggle('hidden', !state.next);
-    var chans = routes.filter(function (x) { return x.type === 'channel' && !x.switchable; }).map(function (c) {
+    var chans = routes.filter(function (x) { return x.type === 'channel' && !x.switchable && !x.hidden; }).map(function (c) {
       return {key: 'ch:' + c.path, name: c.name, type: 'channel', source: c.source, sub: '', body: {channel: c.path}};
     });
     var recent = state.recent.map(function (i) {
@@ -1525,7 +1558,9 @@ button:disabled{opacity:.45;cursor:default}
       .then(function () { busy = false; });
   }
   function switchable() { return state.routes.filter(function (r) { return r.switchable; }); }
-  function channels() { return state.routes.filter(function (r) { return r.type === 'channel' && !r.switchable; }); }
+  // the channel lists leave out hidden channels, except the one a schedule item being edited uses (also)
+  function channels(also) { return state.routes.filter(function (r) { return r.type === 'channel' && !r.switchable && (!r.hidden || r.source === also); }); }
+  function canHide(r) { return r.hidden || (r.type === 'channel' && !r.switchable); }
   function defaultRoute() { var sw = switchable(); return sw.some(function (r) { return r.path === '/youtubelink'; }) ? '/youtubelink' : (sw[0] || {}).path; }
   function obsUrl(path) { return location.protocol + '//' + location.host + path; }
   function copy(text) {
@@ -1575,7 +1610,14 @@ button:disabled{opacity:.45;cursor:default}
       main.appendChild(el('div', 'muted one', r.path + ' · ' + r.typeLabel + (r.title && r.title !== r.name ? ' · ' + r.title : '')));
       li.appendChild(main);
       if (r.switchable) li.appendChild(el('span', 'badge ok', 'Switchable'));
+      if (r.hidden) li.appendChild(el('span', 'badge', 'Hidden'));
       var acts = el('div', 'acts');
+      if (canHide(r)) {
+        var hide = button(r.hidden ? 'Show' : 'Hide', 'small', function () { act('route-hide', {path: r.path, hidden: !r.hidden}); });
+        hide.title = r.hidden ? 'Show this channel in the channel lists again (phone remote, Play, schedule)'
+                              : 'Leave this channel out of the channel lists (phone remote, Play, schedule). Its OBS address keeps working.';
+        acts.appendChild(hide);
+      }
       acts.appendChild(button('↑', 'small', function () { act('route-move', {path: r.path, step: -1}); }, i === 0));
       acts.appendChild(button('↓', 'small', function () { act('route-move', {path: r.path, step: 1}); }, i === state.routes.length - 1));
       acts.appendChild(button('Copy OBS URL', 'small', function () { copy(obsUrl(r.path)); }));
@@ -1634,7 +1676,8 @@ button:disabled{opacity:.45;cursor:default}
   }
   function dayBoxes() { return [].slice.call($('e_days').querySelectorAll('input')); }
   function openEntry(e) {
-    var chans = channels(), match = e && e.type === 'channel' ? chans.filter(function (c) { return c.source === e.source; })[0] : null;
+    var chans = channels(e && e.type === 'channel' ? e.source : null),
+        match = e && e.type === 'channel' ? chans.filter(function (c) { return c.source === e.source; })[0] : null;
     editingEntry = e ? e.id : '';
     $('entryedittitle').textContent = e ? 'Edit the ' + e.time + ' item' : 'Add a schedule item';
     $('e_time').value = e ? e.time : '06:30';
@@ -1982,9 +2025,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                          "source": source, "switchable": bool(body.get("switchable")),
                          "title": found if kind == "channel" else ""}
                 store.save_route(str(body.get("original") or "") or None, route)
-                if kind in ("video", "playlist"):
-                    threading.Thread(target=lambda: store.set_title(kind, source, fetch_title(kind, source)),
-                                     daemon=True).start()
+                if not route["title"]:
+                    fill_title_later(store, kind, source)
                 return 200, {"message": f"Route {path} saved."}
             if action == "route-delete":
                 path = str(body.get("path", ""))
@@ -1992,6 +2034,14 @@ class RequestHandler(BaseHTTPRequestHandler):
                     return 404, {"error": "That route doesn't exist."}
                 store.delete_route(path)
                 return 200, {"message": f"Route {path} deleted."}
+            if action == "route-hide":
+                route = store.find_route(str(body.get("path", "")))
+                if not route:
+                    return 404, {"error": "That route doesn't exist."}
+                hidden = bool(body.get("hidden"))
+                store.set_route_hidden(route["path"], hidden)
+                return 200, {"message": f"{route['name']} is hidden from the channel lists. Its OBS address still works."
+                             if hidden else f"{route['name']} is shown in the channel lists again."}
             if action == "route-move":
                 store.move_route(str(body.get("path", "")), -1 if int(body.get("step", 0)) < 0 else 1)
                 return 200, {"message": "Route moved."}
@@ -2037,8 +2087,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         entry = store.save_entry({"id": old["id"] if old else "", "time": body.get("time"), "days": body.get("days"),
                                   "path": route["path"], "type": kind, "source": source, "title": title,
                                   "enabled": bool(body.get("enabled", True))})
-        if kind in ("video", "playlist") and not title:
-            threading.Thread(target=lambda: store.set_title(kind, source, fetch_title(kind, source)), daemon=True).start()
+        if not title:
+            fill_title_later(store, kind, source)
         return 200, {"message": f"Schedule item saved: {entry['time']}, {days_label(entry['days'])}."}
 
     def admin_settings(self, body: dict) -> tuple[int, dict]:
@@ -3519,9 +3569,8 @@ class RouteDialog:
         except SourceError as exc:
             self.fail(str(exc))
             return
-        if kind in ("video", "playlist"):
-            store = self.app.store
-            threading.Thread(target=lambda: store.set_title(kind, value, fetch_title(kind, value)), daemon=True).start()
+        if not route["title"]:
+            fill_title_later(self.app.store, kind, value)
         self.top.destroy()
         self.app.flash(f"Route {'/' + path.strip('/')} saved.")
 
@@ -3579,7 +3628,9 @@ class ScheduleDialog:
                       style="Bad.TLabel").pack(anchor="w", pady=(4, 0))
 
         app.section(frame, "PLAY", 14)
-        channels = [r for r in app.store.get("routes") if r["type"] == "channel" and not r["switchable"]]
+        # hidden channels are left out, except the one this item already plays
+        channels = [r for r in app.store.get("routes") if r["type"] == "channel" and not r["switchable"]
+                    and (not r.get("hidden") or (entry and entry["type"] == "channel" and r["source"] == entry["source"]))]
         self.channels = channels
         match = next((i for i, c in enumerate(channels) if entry and entry["type"] == "channel" and c["source"] == entry["source"]), None)
         self.mode = tk.StringVar(value="channel" if (entry is None and channels) or match is not None else "link")
@@ -3683,9 +3734,8 @@ class ScheduleDialog:
             entry = self.app.store.save_entry(raw)
         except SourceError as exc:
             return self.fail(str(exc))
-        if kind in ("video", "playlist") and not title:
-            store = self.app.store
-            threading.Thread(target=lambda: store.set_title(kind, value, fetch_title(kind, value)), daemon=True).start()
+        if not title:
+            fill_title_later(self.app.store, kind, value)
         self.top.destroy()
         self.app.flash(f"Schedule item saved: {entry['time']}, {days_label(entry['days'])}.")
 
@@ -4155,8 +4205,9 @@ class App:
         self.link_entry.bind("<Return>", lambda _e: self.play_link())
         self.play_btn = ttk.Button(row, text="Play", style="Accent.TButton", command=self.play_link, width=10)
         self.play_btn.pack(side="right")
-        ttk.Label(tab, text="A video, live, Shorts or playlist link, a channel link or @handle, or an ID.",
-                  style="Muted.TLabel").pack(anchor="w", pady=(4, 0))
+        ttk.Label(tab, text="A video, Shorts or playlist link, a channel link or @handle, or an ID.\n"
+                            "A channel's live link (…/channel/UC…/live) always plays what it streams now.",
+                  style="Muted.TLabel", justify="left").pack(anchor="w", pady=(4, 0))
 
         self.section(tab, "OR PLAY A CHANNEL LIVE")
         row = ttk.Frame(tab)
@@ -4194,13 +4245,15 @@ class App:
         tree.bind("<Double-Button-1>", lambda _e: self.edit_route())
         tree.bind("<Return>", lambda _e: self.edit_route())
         tree.bind("<Delete>", lambda _e: self.delete_route())
+        tree.bind("<<TreeviewSelect>>", lambda _e: self.update_hide_button())
 
         side = ttk.Frame(body)
         side.pack(side="right", fill="y", padx=(12, 0))
         scroll.pack(side="right", fill="y")
         tree.pack(side="left", fill="both", expand=True)
         buttons = [("Add route", self.add_route, "Accent.TButton"), ("Edit", self.edit_route, None),
-                   ("Delete", self.delete_route, None), None, ("Move up", lambda: self.move_route(-1), None),
+                   ("Delete", self.delete_route, None), ("Hide channel", self.toggle_route_hidden, None), None,
+                   ("Move up", lambda: self.move_route(-1), None),
                    ("Move down", lambda: self.move_route(1), None), None,
                    ("Copy OBS URL", self.copy_route_url, None), ("Open in browser", self.open_route, None), None,
                    ("Import…", self.import_routes, None), ("Export…", self.export_routes, None),
@@ -4210,9 +4263,14 @@ class App:
                 ttk.Frame(side, height=12).pack()
                 continue
             text, command, style = item
-            ttk.Button(side, text=text, command=command, style=style or "TButton", width=16).pack(fill="x", pady=(0, 6))
-        ttk.Label(tab, text="Double-click a route to edit it. Routes are not case-sensitive: /Peace and /peace are the same.",
-                  style="Muted.TLabel").pack(anchor="w", pady=(10, 0))
+            button = ttk.Button(side, text=text, command=command, style=style or "TButton", width=16)
+            button.pack(fill="x", pady=(0, 6))
+            if command == self.toggle_route_hidden:
+                self.hide_btn = button
+        ttk.Label(tab, text="Double-click a route to edit it. Routes are not case-sensitive: /Peace and /peace are the same.\n"
+                            "Hide channel leaves a channel out of the phone remote, Now playing and the schedule; "
+                            "its OBS address still works.",
+                  style="Muted.TLabel", justify="left").pack(anchor="w", pady=(10, 0))
 
     def build_schedule(self) -> None:
         tab = self.tab_schedule
@@ -4541,7 +4599,7 @@ class App:
             self.now_title.configure(text="Nothing to show")
             self.now_meta.configure(text="")
 
-        channels = [r for r in routes if r["type"] == "channel" and not r["switchable"]]
+        channels = [r for r in routes if r["type"] == "channel" and not r["switchable"] and not r.get("hidden")]
         chosen = self.channel_box.current()
         old = self.channel_paths[chosen] if 0 <= chosen < len(self.channel_paths) else None
         self.channel_paths = [r["path"] for r in channels]
@@ -4564,12 +4622,34 @@ class App:
         self.tree.delete(*self.tree.get_children())
         for route in self.store.get("routes"):
             shown = route.get("title") or route["source"]
+            kind = TYPE_LABELS[route["type"]] + (" · hidden" if route.get("hidden") else "")
             self.tree.insert("", "end", iid=route["path"], values=(
-                route["name"], route["path"], TYPE_LABELS[route["type"]], shown, "Yes" if route["switchable"] else ""))
+                route["name"], route["path"], kind, shown, "Yes" if route["switchable"] else ""))
         for iid in selected:
             if self.tree.exists(iid):
                 self.tree.selection_set(iid)
                 self.tree.see(iid)
+        self.update_hide_button()
+
+    def update_hide_button(self) -> None:
+        """Routes tab: "Hide channel" for a channel in the channel lists, "Show channel" for a hidden one."""
+        route = self.selected_route()
+        if route and route.get("hidden"):
+            self.hide_btn.configure(text="Show channel", state="normal")
+        else:
+            usable = bool(route and route["type"] == "channel" and not route["switchable"])
+            self.hide_btn.configure(text="Hide channel", state="normal" if usable else "disabled")
+
+    def toggle_route_hidden(self) -> None:
+        """Leave the selected channel out of the channel lists (phone remote, Now playing, schedule), or show it
+        again. Its OBS address keeps working."""
+        route = self.need_selection()
+        if not route or not (route.get("hidden") or (route["type"] == "channel" and not route["switchable"])):
+            return
+        hidden = not route.get("hidden")
+        self.store.set_route_hidden(route["path"], hidden)
+        self.flash(f"{route['name']} is hidden from the channel lists. Its OBS address still works." if hidden
+                   else f"{route['name']} is shown in the channel lists again.")
 
     def refresh_schedule(self) -> None:
         data = self.store.snapshot()
@@ -4893,7 +4973,10 @@ class App:
         if not target or not selection or selection[0] >= len(self.recent_items):
             return
         item = self.recent_items[selection[0]]
-        self.after_play(self.store.play(target["path"], item["type"], item["source"], item.get("title", "")))
+        route = self.store.play(target["path"], item["type"], item["source"], item.get("title", ""))
+        if not route.get("title"):  # e.g. a channel saved by an older version, shown by its ID
+            fill_title_later(self.store, item["type"], item["source"])
+        self.after_play(route)
 
     def clear_recent(self) -> None:
         if self.recent_items and messagebox.askyesno("Clear recent", "Clear the list of recent videos?", parent=self.root):
@@ -5013,7 +5096,7 @@ class App:
                                                 filetypes=[("Route files", "*.json")])
         if not filename:
             return
-        routes = [{k: r[k] for k in ("path", "name", "type", "source", "switchable")} for r in self.store.get("routes")]
+        routes = [{k: r[k] for k in ("path", "name", "type", "source", "switchable", "hidden")} for r in self.store.get("routes")]
         try:
             Path(filename).write_text(json.dumps({"app": APP_NAME, "version": APP_VERSION, "routes": routes},
                                                  indent=2, ensure_ascii=False), encoding="utf-8")

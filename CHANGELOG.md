@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.1.10
+
+- **A channel's live address works everywhere a link goes**, with the channel's name: `https://www.youtube.com/channel/UC…/live` (or `youtube.com/@handle/live`) pasted in Now playing, the phone remote, a control link, a schedule item or a route is saved by the channel's ID and plays whatever the channel streams live now, so it keeps working when a broadcast ends and the next one gets a new link (YouTube often does this every day). Recent, Now playing, the schedule and routes show the channel's name instead of its `UC…` ID: a channel that is a route takes the route's name at once, any other is looked up on YouTube in the background. Channels saved in Recent by older versions get their name the next time they're played from the app.
+- **Hide or show a channel.** Channel live routes are the saved list of live channels (each saved by its channel ID). **Hide channel** in the Routes tab (**Hide** on the full control page) leaves a channel out of the channel lists: the phone remote, Now playing's "Play channel", the full control page's Play tab and the schedule's channel choice. Its OBS address, control links (`channel=/murlis`) and schedule items that play it keep working. **Show channel** (**Show**) puts it back. Hidden channels are marked in the Routes list, stay hidden when the route is edited, and are kept in exported route files.
+- The hint under **Play a YouTube link** says that a channel's live link always plays what it streams now.
+
 ## 2.1.9
 
 - **Fixed: a Mac couldn't restart or shut down while the app was hidden in the menu bar** ("Your Mac hasn't restarted because YouTube OBS Server failed to quit"). The app ignores Quit requests while hidden, so Vorssaint's Auto Quit can't stop the server, but it couldn't tell macOS's own Quit from Vorssaint's: the Mac app's Tk answered every Quit request itself, so macOS's "logging out / restarting / shutting down" notice never arrived. The app now receives Quit requests itself and reads the reason and sender macOS attaches. A Quit for log out, restart or shut down (or any Quit from macOS's loginwindow) quits at once; a Quit from Vorssaint or the Dock is still ignored while hidden. Affected every Mac version since 2.1.2.
