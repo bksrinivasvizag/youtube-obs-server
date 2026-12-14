@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Right-click menu** (Cut, Copy, Paste, Select all) in every text box of the app, including **Play a YouTube link**.
+
 ## 2.1.10
 
 - **A channel's live address works everywhere a link goes**, with the channel's name: `https://www.youtube.com/channel/UC…/live` (or `youtube.com/@handle/live`) pasted in Now playing, the phone remote, a control link, a schedule item or a route is saved by the channel's ID and plays whatever the channel streams live now, so it keeps working when a broadcast ends and the next one gets a new link (YouTube often does this every day). Recent, Now playing, the schedule and routes show the channel's name instead of its `UC…` ID: a channel that is a route takes the route's name at once, any other is looked up on YouTube in the background. Channels saved in Recent by older versions get their name the next time they're played from the app.

@@ -3740,6 +3740,41 @@ class ScheduleDialog:
         self.app.flash(f"Schedule item saved: {entry['time']}, {days_label(entry['days'])}.")
 
 
+def add_edit_menu(root) -> None:
+    """Right-click Cut / Copy / Paste / Select all on every text box in the window."""
+    menu = tk.Menu(root, tearoff=0)
+    state = {"w": None}
+
+    def fire(event_name: str) -> None:
+        w = state["w"]
+        if w is not None:
+            w.focus_set()
+            w.event_generate(event_name)
+
+    menu.add_command(label="Cut", command=lambda: fire("<<Cut>>"))
+    menu.add_command(label="Copy", command=lambda: fire("<<Copy>>"))
+    menu.add_command(label="Paste", command=lambda: fire("<<Paste>>"))
+    menu.add_separator()
+    menu.add_command(label="Select all", command=lambda: fire("<<SelectAll>>"))
+
+    def show(event) -> None:
+        w = event.widget
+        if not isinstance(w, (tk.Entry, ttk.Entry, ttk.Combobox, tk.Text)):
+            return
+        state["w"] = w
+        editable = str(w.cget("state")) not in ("disabled", "readonly")
+        has_sel = bool(w.selection_present()) if hasattr(w, "selection_present") else bool(w.tag_ranges("sel"))
+        menu.entryconfigure("Cut", state="normal" if editable and has_sel else "disabled")
+        menu.entryconfigure("Copy", state="normal" if has_sel else "disabled")
+        menu.entryconfigure("Paste", state="normal" if editable else "disabled")
+        w.focus_set()
+        menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    for button in ("<Button-3>", "<Button-2>") if sys.platform == "darwin" else ("<Button-3>",):
+        root.bind_all(button, show)
+
+
 class App:
     def __init__(self, root, store: Store, server: ServerController, scheduler: Scheduler,
                  instance: SingleInstance, at_login: bool):
@@ -5394,6 +5429,7 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001
             log_event(f"couldn't add \"{JUMP_LIST_QUIT}\" to the taskbar menu: {exc}")
     root = tk.Tk()
+    add_edit_menu(root)
     App(root, store, server, scheduler, instance, args.startup)
     root.mainloop()
     scheduler.stop()
