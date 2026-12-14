@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.11
 
 - **Right-click menu** (Cut, Copy, Paste, Select all) in every text box of the app, including **Play a YouTube link**.
 

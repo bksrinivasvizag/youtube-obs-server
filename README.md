@@ -1,10 +1,10 @@
 # YouTube OBS Server
 
-## Download YouTube OBS Server 2.1.10
+## Download YouTube OBS Server 2.1.11
 
 | Computer | Download |
 |---|---|
-| **Windows** | [YouTubeOBSServer-Setup-2.1.10.exe](https://github.com/bksrinivasvizag/youtube-obs-server/releases/download/v2.1.10/YouTubeOBSServer-Setup-2.1.10.exe) |
+| **Windows** | [YouTubeOBSServer-Setup-2.1.11.exe](https://github.com/bksrinivasvizag/youtube-obs-server/releases/download/v2.1.11/YouTubeOBSServer-Setup-2.1.11.exe) |
 | **Mac** (new install; the app then updates itself to the newest version) | [YouTubeOBSServer-2.1.9.dmg](https://github.com/bksrinivasvizag/youtube-obs-server/releases/download/v2.1.10/YouTubeOBSServer-2.1.9.dmg) |
 
 Checksums are in `SHA256SUMS.txt` on the [Releases page](https://github.com/bksrinivasvizag/youtube-obs-server/releases/latest), where newer versions appear.
